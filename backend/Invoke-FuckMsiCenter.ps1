@@ -1,4 +1,4 @@
-# Fuck-MSI-Center CLI and JSON bridge for GPU, system and battery APIs.
+# Fuck-MSI-Center CLI and JSON bridge for GPU, fan, system and battery APIs.
 # This script never elevates itself and never shuts down or restarts Windows.
 
 #requires -Version 5.1
@@ -10,7 +10,7 @@ param(
         'Status', 'Plan', 'Request',
         'OCStatus', 'OCPlan', 'OCProbe', 'OCSave', 'OCApply',
         'SystemStatus', 'SystemPlan', 'SystemSet',
-        'BatteryStatus', 'BatteryPlan', 'BatterySet',
+        'BatteryStatus', 'BatteryPlan', 'BatterySet', 'FanStatus',
         'DirectProbe', 'DirectGpuPlan', 'DirectGpuRequest'
     )]
     [string]$Command,
@@ -138,6 +138,9 @@ try {
             }
             Set-MsiDirectBatteryLimit -ChargeLimitPercent ([int]$ChargeLimitPercent) `
                 -ConfirmBatteryChange:$ConfirmBatteryChange
+        }
+        'FanStatus' {
+            Get-MsiDirectFanState
         }
         'DirectProbe' {
             Get-MsiDirectHardwareProbe

@@ -7,7 +7,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:ApiVersion = '0.4.0'
+$script:ApiVersion = '0.5.0'
 $script:ExpectedManufacturerPattern = 'Micro-Star|MSI'
 $script:FullFeatureModels = @('Sword 16 HX B14VGKG')
 # MSI publishes one byte-identical E15P2IMS.110 image for these three Sword 16
@@ -62,7 +62,7 @@ function Assert-MsiDirectHardwareIdentity {
         AccessTier = $accessTier
         HorizontalCompatibility = ($accessTier -eq 'GpuModeOnly')
         AllowedCapabilities = if ($accessTier -eq 'Full') {
-            @('GpuMode', 'GpuOc', 'WebCam', 'Battery', 'SystemControls')
+            @('GpuMode', 'GpuOc', 'WebCam', 'Battery', 'FanMonitor', 'SystemControls')
         }
         else {
             @('GpuMode', 'GpuOc')
@@ -194,6 +194,100 @@ function Invoke-MsiDirectAcpiGet {
     [byte[]]$request = [byte[]]::new(32)
     $request[0] = $Selector
     return Invoke-MsiDirectAcpiMethod -Context $Context -Method $Method -Request $request
+}
+
+function Invoke-MsiDirectAcpiGetFan {
+    param(
+        [Parameter(Mandatory = $true)]$Context,
+        [Parameter(Mandatory = $true)][ValidateSet(0, 1, 2)][byte]$Selector
+    )
+
+    [byte[]]$request = [byte[]]::new(32)
+    $request[0] = $Selector
+    return Invoke-MsiDirectAcpiMethod -Context $Context -Method 'Get_Fan' -Request $request
+}
+
+function Convert-MsiDirectFanCounterToRpm {
+    param(
+        [Parameter(Mandatory = $true)][byte]$High,
+        [Parameter(Mandatory = $true)][byte]$Low
+    )
+
+    [int]$counter = ([int]$High -shl 8) + [int]$Low
+    if ($counter -eq 0) { return $null }
+    return [int](60000000.0 / ($counter * 2.0 * 62.5))
+}
+
+function Get-MsiDirectFanStateInternal {
+    param([Parameter(Mandatory = $true)]$Context)
+
+    $telemetry = Invoke-MsiDirectAcpiGetFan -Context $Context -Selector 0
+    $cpuCurve = Invoke-MsiDirectAcpiGetFan -Context $Context -Selector 1
+    $gpuCurve = Invoke-MsiDirectAcpiGetFan -Context $Context -Selector 2
+    $fanMode = Invoke-MsiDirectAcpiGet -Context $Context -Method Get_Data -Selector 0xD4
+
+    if ($telemetry.Flag -eq 0 -or $telemetry.Response.Length -lt 5) {
+        throw "Get_Fan(0) returned invalid fan telemetry: $($telemetry.ResponseHex)"
+    }
+    foreach ($curveResult in @($cpuCurve, $gpuCurve)) {
+        if ($curveResult.Flag -eq 0 -or $curveResult.Response.Length -lt 8) {
+            throw "$($curveResult.Method) returned an invalid fan curve: $($curveResult.ResponseHex)"
+        }
+    }
+    if ($fanMode.Flag -ne 1 -or $fanMode.Response.Length -lt 2 -or
+        ($null -ne $fanMode.ReturnValue -and -not [bool]$fanMode.ReturnValue)) {
+        throw "Get_Data(0xD4) returned an invalid fan-mode response: $($fanMode.ResponseHex)"
+    }
+
+    [int[]]$cpuPercentages = @($cpuCurve.Response[2..7] | ForEach-Object { [int]$_ })
+    [int[]]$gpuPercentages = @($gpuCurve.Response[2..7] | ForEach-Object { [int]$_ })
+    if (@($cpuPercentages + $gpuPercentages | Where-Object { $_ -lt 0 -or $_ -gt 100 }).Count -ne 0) {
+        throw 'Get_Fan returned a curve value outside the validated 0..100 percent range.'
+    }
+
+    [byte]$d4 = $fanMode.Response[1]
+    return [pscustomobject]@{
+        Success = $true
+        Supported = $true
+        ReadOnly = $true
+        CpuRpm = Convert-MsiDirectFanCounterToRpm -High $telemetry.Response[1] -Low $telemetry.Response[2]
+        GpuRpm = Convert-MsiDirectFanCounterToRpm -High $telemetry.Response[3] -Low $telemetry.Response[4]
+        CpuCurvePercent = $cpuPercentages
+        GpuCurvePercent = $gpuPercentages
+        AdvancedMode = (($d4 -band 0x80) -ne 0)
+        FanMode = if (($d4 -band 0x80) -ne 0) { 'Advanced' } else { 'Automatic' }
+        FanModeData = [int]$d4
+        FanModeDataHex = ('0x{0:X2}' -f $d4)
+        TelemetryRaw = $telemetry.ResponseHex
+        CpuCurveRaw = Format-MsiDirectBytes -Bytes $cpuCurve.Response -Maximum 8
+        GpuCurveRaw = Format-MsiDirectBytes -Bytes $gpuCurve.Response -Maximum 8
+        FanModeRaw = $fanMode.ResponseHex
+        Backend = 'DirectWmiAcpi'
+        ServiceIndependent = $true
+        Calls = @('MSI_ACPI.Get_Fan(0)', 'MSI_ACPI.Get_Fan(1)', 'MSI_ACPI.Get_Fan(2)', 'MSI_ACPI.Get_Data(0xD4)')
+        SetFanCalls = 0
+        SetDataCalls = 0
+        FirmwareWriteCalls = 0
+    }
+}
+
+function Get-MsiDirectFanState {
+    [CmdletBinding()]
+    param()
+
+    $identity = Assert-MsiDirectHardwareIdentity -Capability Full
+    $mutex = Enter-MsiDirectAcpiMutex
+    try {
+        $state = Get-MsiDirectFanStateInternal -Context (New-MsiDirectAcpiContext)
+        $state | Add-Member -NotePropertyMembers @{
+            ApiVersion = $script:ApiVersion
+            Operation = 'FanStatus'
+            Manufacturer = $identity.Manufacturer
+            Model = $identity.Model
+        }
+        return $state
+    }
+    finally { Exit-MsiDirectAcpiMutex -Mutex $mutex }
 }
 
 function Invoke-MsiDirectSetData {
@@ -1100,6 +1194,7 @@ function Request-MsiDirectGpuModeSwitch {
 }
 
 Export-ModuleMember -Function `
+    Get-MsiDirectFanState, `
     Get-MsiDirectBatteryState, `
     Get-MsiDirectBatteryPlan, `
     Set-MsiDirectBatteryLimit, `

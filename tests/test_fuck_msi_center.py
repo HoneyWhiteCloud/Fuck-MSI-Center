@@ -66,6 +66,7 @@ class GuiShutdownFlowTests(unittest.TestCase):
         self.assertEqual(str(self.app.open_oc_button.cget("state")), "normal")
         self.assertEqual(str(self.app.open_system_button.cget("state")), "disabled")
         self.assertEqual(str(self.app.open_battery_button.cget("state")), "disabled")
+        self.assertEqual(str(self.app.open_fan_button.cget("state")), "disabled")
         self.assertIn("僅 GPU 功能", str(self.app.compatibility_value.cget("text")))
 
     def test_full_model_keeps_all_feature_buttons_available(self) -> None:
@@ -89,6 +90,7 @@ class GuiShutdownFlowTests(unittest.TestCase):
         self.assertEqual(str(self.app.open_oc_button.cget("state")), "normal")
         self.assertEqual(str(self.app.open_system_button.cget("state")), "normal")
         self.assertEqual(str(self.app.open_battery_button.cget("state")), "normal")
+        self.assertEqual(str(self.app.open_fan_button.cget("state")), "normal")
 
     def test_cancel_switch_confirmation_sends_no_request_and_no_shutdown(self) -> None:
         for target in GUI.MODE_ORDER:
@@ -499,6 +501,80 @@ class GuiShutdownFlowTests(unittest.TestCase):
         finally:
             dialog.busy = False
             dialog.close()
+
+
+class FanMonitorFlowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.dpi_mode = GUI.enable_windows_high_dpi_awareness()
+
+    def setUp(self) -> None:
+        self.root = tk.Tk()
+        self.root.withdraw()
+        with mock.patch.object(GUI.FuckMsiCenterApp, "refresh_status"):
+            self.app = GUI.FuckMsiCenterApp(self.root, self.dpi_mode)
+        self.app.admin = True
+        self.app.access_tier = "Full"
+        with mock.patch.object(GUI.MsiFanMonitorWindow, "refresh"):
+            self.dialog = GUI.MsiFanMonitorWindow(self.app)
+        self.app.fan_dialog = self.dialog
+
+    @staticmethod
+    def state() -> dict:
+        return {
+            "Success": True,
+            "Supported": True,
+            "CpuRpm": 2743,
+            "GpuRpm": 2743,
+            "CpuCurvePercent": [35, 40, 45, 50, 60, 70],
+            "GpuCurvePercent": [0, 40, 45, 50, 60, 70],
+            "AdvancedMode": False,
+            "FanMode": "Automatic",
+            "FanModeDataHex": "0x0D",
+        }
+
+    def tearDown(self) -> None:
+        self.root.destroy()
+
+    def test_valid_status_is_rendered_as_read_only_telemetry(self) -> None:
+        self.dialog._finish_refresh(self.state())
+        self.assertIn("2743 RPM", self.dialog.cpu_var.get())
+        self.assertIn("自動", self.dialog.mode_var.get())
+        self.assertIn("35% / 40%", self.dialog.cpu_curve_var.get())
+        self.assertIn("Get_Fan", self.dialog.raw_var.get())
+        self.assertFalse(self.dialog.busy)
+
+    def test_refresh_uses_only_fan_status(self) -> None:
+        with (
+            mock.patch.object(GUI, "invoke_fan_api", return_value=self.state()) as api,
+            mock.patch.object(
+                self.app, "_run_async", side_effect=lambda work, done, on_error=None: done(work())
+            ),
+        ):
+            self.dialog.refresh()
+        api.assert_called_once_with()
+        self.assertIsNotNone(self.dialog.status)
+
+    def test_invalid_curve_is_rejected_and_never_retried(self) -> None:
+        bad = self.state()
+        bad["CpuCurvePercent"] = [35, 40]
+        with mock.patch.object(GUI.messagebox, "showerror") as error:
+            self.dialog._finish_refresh(bad)
+        error.assert_called_once()
+        self.assertIsNone(self.dialog.status)
+
+    def test_fan_api_rejects_every_non_read_only_command(self) -> None:
+        with mock.patch.object(GUI, "run_process") as run:
+            with self.assertRaises(ValueError):
+                GUI.invoke_fan_api("FanSet")
+        run.assert_not_called()
+        with mock.patch.object(
+            GUI, "run_process", return_value=(0, '{"Success":true}')
+        ) as run:
+            GUI.invoke_fan_api()
+        arguments = run.call_args.args[0]
+        self.assertEqual(arguments[arguments.index("-Command") + 1], "FanStatus")
+        self.assertFalse(any("Set" in argument for argument in arguments))
 
 
 class BatteryFlowTests(unittest.TestCase):

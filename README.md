@@ -3,7 +3,7 @@
 Fuck-MSI-Center 是適用於 MSI Sword 16 HX E15P2 平台的輕量 MSI Center 替代工具。已完成
 完整實機驗證的機型是 B14VGKG；使用相同 E15P2IMS.110 BIOS 的 B14VEKG／B14VFKG
 以「水平相容模式」開放 GPU MUX 與 GPU 調校。除此之外，工具也在完整驗證機型提供
-系統快捷控制與電池充電上限：
+系統快捷控制、電池充電上限與唯讀風扇監控：
 
 - MSHybrid、Discrete 與 Integrated 三模式狀態與切換；
 - 直接 UEFI authoritative status、legacy WMI cross-check 與 AP pending guard；
@@ -23,6 +23,8 @@ Fuck-MSI-Center 是適用於 MSI Sword 16 HX E15P2 平台的輕量 MSI Center �
 - 跨程序序列化 CentralServer 事务、单次 Set 与 Get 读回验证，失败不重试。
 - Battery Master 60%、80%、100% 充電上限，使用直接 MSI_ACPI 後端；
 - 目前硬體上限讀取、逐次確認、保留 D7 最高位元與单次寫入後讀回驗證。
+- 直接 `MSI_ACPI.Get_Fan/Get_Data` 的 CPU/GPU RPM、六點曲線與自動／進階模式監控；
+- 風扇功能只讀，零 `Set_Fan`／`Set_Data`，不依賴 MSI Center 或 CentralServer。
 
 此目錄是自包含的發布單位，可直接作為 GitHub repository 根目錄。GUI 不依賴上層
 `Fuck-MSI-Center-RE` 的研究筆記、evidence 或其他 `tools` 目錄。
@@ -49,6 +51,7 @@ Fuck-MSI-Center/
 │  ├─ Test-MsiSystemControlApi.ps1     # IsSupport/Get/Plan 非破壞測試
 │  ├─ Test-MsiDirectHardwareApi.ps1     # 直接後端零寫入 contract test
 │  ├─ Test-MsiBatteryApi.ps1            # 電池硬體 mock tests／可選唯讀實機檢查
+│  ├─ Test-MsiFanApi.ps1                # 風扇解析與零寫入 contract tests
 │  ├─ Test-MsiGpuModeApi.ps1             # Production Status／Plan 唯讀整合測試
 │  ├─ Read-MsiGpuMode.ps1            # Read-only applied-mode probe
 │  ├─ Read-MsiGpuSwitchRequestState.ps1 # Read-only Get_AP(0) probe
@@ -60,8 +63,8 @@ Fuck-MSI-Center/
 Production GPU MUX firmware write 邏輯位於 `MsiDirectHardwareApi.psm1`，透過 Windows
 firmware-environment API 與直接 `MSI_ACPI` 執行；舊 CentralServer harness 只保留作研究
 比較。GPU profile／offset 寫入只存在於 `MsiGpuOcApi.psm1`，General Settings Set 只存在於 `MsiSystemControlApi.psm1`。Python GUI 只呼叫 `backend\Invoke-FuckMsiCenter.ps1` 的 JSON API，
-不直接寫 Registry、WMI、UEFI、EC 或 NVAPI。電池充電上限的讀取、計畫與受護寫入也位於
-`MsiDirectHardwareApi.psm1`。
+不直接寫 Registry、WMI、UEFI、EC 或 NVAPI。電池充電上限的讀取、計畫與受護寫入，以及
+風扇的嚴格唯讀狀態查詢，也位於 `MsiDirectHardwareApi.psm1`。
 
 ## 系統需求
 
@@ -73,12 +76,12 @@ firmware-environment API 與直接 `MSI_ACPI` 執行；舊 CentralServer harness
 
 ### 機型與功能層級
 
-| SMBIOS 機型 | GPU MUX | GPU OC | 系統快捷控制 | 電池上限 |
-|---|---:|---:|---:|---:|
-| Sword 16 HX B14VGKG | 完整驗證 | 開放 | 開放 | 開放 |
-| Sword 16 HX B14VEKG | E15P2 水平相容 | 開放 | 鎖定 | 鎖定 |
-| Sword 16 HX B14VFKG | E15P2 水平相容 | 開放 | 鎖定 | 鎖定 |
-| 其他機型 | 拒絕 | GUI 鎖定 | 拒絕 | 拒絕 |
+| SMBIOS 機型 | GPU MUX | GPU OC | 系統快捷控制 | 電池上限 | 風扇監控 |
+|---|---:|---:|---:|---:|---:|
+| Sword 16 HX B14VGKG | 完整驗證 | 開放 | 開放 | 開放 | 唯讀開放 |
+| Sword 16 HX B14VEKG | E15P2 水平相容 | 開放 | 鎖定 | 鎖定 | 鎖定 |
+| Sword 16 HX B14VFKG | E15P2 水平相容 | 開放 | 鎖定 | 鎖定 | 鎖定 |
+| 其他機型 | 拒絕 | GUI 鎖定 | 拒絕 | 拒絕 | 拒絕 |
 
 三個 Sword 16 HX GPU SKU 的原廠 E15P2IMS.110 映像已確認 SHA-256 與逐位元內容完全
 相同。水平相容機型啟動後會顯示一次警告，且每次 MUX 寫入確認仍會標示尚未完成該
@@ -154,6 +157,28 @@ Status、Plan、Set 與 GUI 都會顯示「尚未驗證版本」警告。
 驗證範圍（2026-10-02）：本機官方服務唯讀命令讀到 raw `0xE4`、上限 100%；18 組後端
 mock 模式轉換與 8 個電池 GUI 測試通過。此次 UAC 被取消，直接 production WMI 讀取與
 實際 Set／充電停止行為尚未實機驗證，沒有修改本機充電上限。
+
+## 風扇監控（唯讀）
+
+主視窗按「風扇監控（唯讀）」可直接顯示 CPU/GPU RPM、目前 CPU/GPU 六點輸出比例，
+以及 D4 bit7 所表示的 Automatic／Advanced 模式。後端只呼叫：
+
+```text
+MSI_ACPI.Get_Fan(0)
+MSI_ACPI.Get_Fan(1)
+MSI_ACPI.Get_Fan(2)
+MSI_ACPI.Get_Data(0xD4)
+```
+
+`FanStatus` 不連線 MSI Center/CentralServer、不讀 MSI profile Registry，也沒有任何
+`Set_Fan` 或 `Set_Data` 路徑。response flag、長度和六點的 `0..100` 範圍不符合預期時
+會 fail closed。此功能目前只對實機驗證的 Sword 16 HX B14VGKG 開放。
+
+2026-10-12 管理員唯讀 probe 讀到 CPU/GPU 各 2743 RPM、CPU curve
+`35/40/45/50/60/70%`、GPU curve `0/40/45/50/60/70%`、D4=`0x0D`（Automatic），
+並記錄 `SetFanCalls=0`、`SetDataCalls=0`、`FirmwareWriteCalls=0`。Cooler Boost 的官方
+status primitive `Get_Device(3)` 在本機回 `Flag=0`，因此不開放；進階曲線寫入也仍待
+另行明確授權的受控實機 Set/read-back 驗證。
 
 ## GPU 核心／VRAM 調校
 
@@ -246,7 +271,8 @@ python .\tests\test_fuck_msi_center.py
 
 測試涵蓋預設不勾選、三種模式在勾選／未勾選自動關機時均只確認一次、拒絕確認時零 request、failure 不關機、未 opt-in 不關機、
 accepted + opt-in 只呼叫 mocked shutdown、非管理員啟動／UAC 取消時不建立 Tk 視窗，
-以及取消 GPU profile 保存／offset 套用時零 backend call、Gaming target 映射與確認旗標。
+取消 GPU profile 保存／offset 套用時零 backend call、Gaming target 映射與確認旗標，
+以及風扇唯讀 API allowlist、資料格式和 GUI 顯示。
 
 Bundled GPU OC API 的非破壞測試：
 
@@ -276,6 +302,20 @@ feature state 前后不变；测试输出中的 `SetCommandsSent` 必须为 `0`�
 此測試驗證 GPU UEFI byte 5 mask、D1/BE plan 與 WebCam confirmation guard，輸出中的
 `SetDataCalls` 與 `FirmwareWriteCalls` 必須都是 `0`。非 elevated shell 會跳過需要
 `SeSystemEnvironmentPrivilege`／MSI_ACPI 權限的 live read-only probe。
+
+風扇 API 的 mock／零寫入 contract test：
+
+```powershell
+.\backend\Test-MsiFanApi.ps1
+```
+
+此測試驗證 RPM 公式、CPU/GPU 六點曲線、D4 Automatic/Advanced 解碼，以及三个写入
+计数均为 0。管理员 shell 可加 `-IncludeLiveReadOnly`；该选项仍只执行 exported
+`Get-MsiDirectFanState`，不会调用任何 setter。JSON bridge 的只读查询为：
+
+```powershell
+.\backend\Invoke-FuckMsiCenter.ps1 -Command FanStatus -Json
+```
 
 Production GPU API 的 elevated 唯讀整合測試：
 

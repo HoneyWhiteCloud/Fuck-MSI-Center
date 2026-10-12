@@ -1,4 +1,4 @@
-"""Fuck-MSI-Center: MSI MUX, GPU offsets, system controls and battery limits.
+"""Fuck-MSI-Center: MSI MUX, GPU offsets, fan monitor, system controls and battery limits.
 
 The GUI is intentionally a thin process/JSON client.  Firmware, Registry, and
 GPU writes live in guarded PowerShell APIs and are never retried automatically.
@@ -475,6 +475,20 @@ def invoke_battery_api(
     return result
 
 
+def invoke_fan_api(command: str = "FanStatus") -> dict[str, Any]:
+    """Call the strictly read-only direct fan API through PowerShell."""
+    if command != "FanStatus":
+        raise ValueError("風扇 API 僅支援唯讀 FanStatus。")
+    arguments = [
+        str(POWERSHELL), "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+        "Bypass", "-File", str(API_CLI), "-Command", command, "-Json",
+    ]
+    exit_code, output = run_process(arguments)
+    result = parse_json_output(output)
+    result.setdefault("ProcessExitCode", exit_code)
+    return result
+
+
 def read_ap_state() -> dict[str, Any]:
     arguments = [
         str(POWERSHELL),
@@ -534,6 +548,7 @@ class FuckMsiCenterApp:
         self.oc_dialog: MsiGpuOcWindow | None = None
         self.system_dialog: MsiSystemControlWindow | None = None
         self.battery_dialog: MsiBatteryWindow | None = None
+        self.fan_dialog: MsiFanMonitorWindow | None = None
         self.events: queue.Queue[tuple[Callable[..., None], tuple[Any, ...]]] = queue.Queue()
 
         self._configure_style()
@@ -650,6 +665,10 @@ class FuckMsiCenterApp:
             action_bar, text="電池充電上限", command=self.open_battery_window
         )
         self.open_battery_button.pack(fill="x", pady=(8, 0))
+        self.open_fan_button = ttk.Button(
+            action_bar, text="風扇監控（唯讀）", command=self.open_fan_window
+        )
+        self.open_fan_button.pack(fill="x", pady=(8, 0))
 
         switch_frame = ttk.LabelFrame(outer, text="GPU MUX 目標模式", padding=self._px(12))
         switch_frame.grid(row=2, column=0, sticky="ew", pady=(0, 10))
@@ -772,8 +791,13 @@ class FuckMsiCenterApp:
         self.open_battery_button.configure(
             state="normal" if not busy and full_features_allowed else "disabled"
         )
+        self.open_fan_button.configure(
+            state="normal" if not busy and full_features_allowed else "disabled"
+        )
         if self.battery_dialog is not None:
             self.battery_dialog._update_actions()
+        if self.fan_dialog is not None:
+            self.fan_dialog._update_actions()
         self._update_button_states()
 
     def open_oc_window(self) -> None:
@@ -823,6 +847,22 @@ class FuckMsiCenterApp:
             self.battery_dialog.window.lift()
             return
         self.battery_dialog = MsiBatteryWindow(self)
+
+    def open_fan_window(self) -> None:
+        if self.busy:
+            return
+        if self.access_tier != "Full":
+            messagebox.showwarning(
+                "功能限於已驗證機型",
+                "風扇監控目前只對 Sword 16 HX B14VGKG 開放。",
+                parent=self.root,
+            )
+            return
+        if self.fan_dialog is not None and self.fan_dialog.window.winfo_exists():
+            self.fan_dialog.window.deiconify()
+            self.fan_dialog.window.lift()
+            return
+        self.fan_dialog = MsiFanMonitorWindow(self)
 
     def _on_auto_shutdown_changed(self) -> None:
         if self.auto_shutdown_var.get():
@@ -1173,6 +1213,127 @@ class FuckMsiCenterApp:
         self.root.update_idletasks()
         self.log(f"已複製命令：{SHUTDOWN_COMMAND}（尚未執行）")
         self.footer_value.configure(text="已複製完整關機命令；工具沒有執行它")
+
+
+class MsiFanMonitorWindow:
+    """Read live fan telemetry and controller state without exposing setters."""
+
+    def __init__(self, app: FuckMsiCenterApp) -> None:
+        self.app = app
+        self.window = tk.Toplevel(app.root)
+        self.window.title(f"{APP_NAME} | 風扇監控（唯讀）")
+        self.window.transient(app.root)
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
+        width = min(app._px(680), int(self.window.winfo_screenwidth() * 0.90))
+        height = min(app._px(430), int(self.window.winfo_screenheight() * 0.90))
+        self.window.geometry(f"{width}x{height}")
+        self.window.minsize(min(width, app._px(600)), height)
+        self.busy = False
+        self.status: dict[str, Any] | None = None
+        self.cpu_var = tk.StringVar(value="CPU 風扇：讀取中…")
+        self.gpu_var = tk.StringVar(value="GPU 風扇：讀取中…")
+        self.mode_var = tk.StringVar(value="控制模式：讀取中…")
+        self.cpu_curve_var = tk.StringVar(value="CPU 曲線：讀取中…")
+        self.gpu_curve_var = tk.StringVar(value="GPU 曲線：讀取中…")
+        self.raw_var = tk.StringVar(value="")
+        self.footer_var = tk.StringVar(value="")
+
+        outer = ttk.Frame(self.window, padding=app._px(18))
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+        ttk.Label(outer, text="風扇監控", style="Title.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(
+            outer,
+            text="直接讀取 MSI_ACPI；不連線 MSI Center/CentralServer，也不提供任何寫入。",
+            wraplength=app._px(620), justify="left", style="Muted.TLabel",
+        ).grid(row=1, column=0, sticky="w", pady=(8, 16))
+
+        telemetry = ttk.LabelFrame(outer, text="即時轉速", padding=app._px(12))
+        telemetry.grid(row=2, column=0, sticky="ew")
+        ttk.Label(telemetry, textvariable=self.cpu_var, style="Status.TLabel").pack(anchor="w")
+        ttk.Label(telemetry, textvariable=self.gpu_var, style="Status.TLabel").pack(anchor="w", pady=(8, 0))
+        ttk.Label(telemetry, textvariable=self.mode_var).pack(anchor="w", pady=(8, 0))
+
+        curves = ttk.LabelFrame(outer, text="目前六點輸出比例", padding=app._px(12))
+        curves.grid(row=3, column=0, sticky="ew", pady=(12, 0))
+        ttk.Label(curves, textvariable=self.cpu_curve_var).pack(anchor="w")
+        ttk.Label(curves, textvariable=self.gpu_curve_var).pack(anchor="w", pady=(6, 0))
+        ttk.Label(outer, textvariable=self.raw_var, style="Muted.TLabel").grid(
+            row=4, column=0, sticky="w", pady=(10, 0)
+        )
+        actions = ttk.Frame(outer)
+        actions.grid(row=5, column=0, sticky="ew", pady=(14, 0))
+        self.refresh_button = ttk.Button(actions, text="重新整理", command=self.refresh)
+        self.refresh_button.pack(side="left")
+        ttk.Label(actions, textvariable=self.footer_var, style="Muted.TLabel").pack(
+            side="left", padx=(12, 0)
+        )
+        self._update_actions()
+        self.refresh()
+
+    def close(self) -> None:
+        if self.busy:
+            return
+        self.app.fan_dialog = None
+        self.window.destroy()
+
+    def _update_actions(self) -> None:
+        self.refresh_button.configure(
+            state="normal" if not self.busy and not self.app.busy else "disabled"
+        )
+
+    def _set_busy(self, busy: bool, footer: str = "") -> None:
+        self.busy = busy
+        self.footer_var.set(footer)
+        self.app._set_busy(busy, footer)
+        self._update_actions()
+
+    def _show_error(self, error: Any) -> None:
+        self.status = None
+        self.cpu_var.set("CPU 風扇：讀取失敗")
+        self.gpu_var.set("GPU 風扇：讀取失敗")
+        self.mode_var.set("控制模式：未知")
+        self._set_busy(False, "唯讀查詢失敗；請重新整理")
+        self.app.log(f"FanStatus：{error}")
+        messagebox.showerror("風扇監控", str(error), parent=self.window)
+
+    def refresh(self) -> None:
+        if self.busy or self.app.busy:
+            return
+        self.status = None
+        self._set_busy(True, "正在直接讀取風扇狀態…")
+        self.app._run_async(invoke_fan_api, self._finish_refresh, self._show_error)
+
+    def _finish_refresh(self, result: dict[str, Any]) -> None:
+        cpu_curve = result.get("CpuCurvePercent")
+        gpu_curve = result.get("GpuCurvePercent")
+        valid_curves = (
+            isinstance(cpu_curve, list) and len(cpu_curve) == 6
+            and isinstance(gpu_curve, list) and len(gpu_curve) == 6
+            and all(isinstance(value, int) and 0 <= value <= 100 for value in cpu_curve + gpu_curve)
+        )
+        if not result.get("Success") or not result.get("Supported") or not valid_curves:
+            self._show_error(result.get("Error") or "韌體未回傳已驗證的風扇資料格式。")
+            return
+
+        def rpm_text(value: Any) -> str:
+            return "停止／未回報" if value is None else f"{int(value)} RPM"
+
+        self.status = result
+        self.cpu_var.set(f"CPU 風扇：{rpm_text(result.get('CpuRpm'))}")
+        self.gpu_var.set(f"GPU 風扇：{rpm_text(result.get('GpuRpm'))}")
+        mode = "進階曲線" if result.get("AdvancedMode") else "自動"
+        self.mode_var.set(f"控制模式：{mode}")
+        self.cpu_curve_var.set("CPU：" + " / ".join(f"{value}%" for value in cpu_curve))
+        self.gpu_curve_var.set("GPU：" + " / ".join(f"{value}%" for value in gpu_curve))
+        self.raw_var.set(f"D4={result.get('FanModeDataHex')}；資料來源：Get_Fan / Get_Data（唯讀）")
+        self.app.log(
+            f"FanStatus：CPU {rpm_text(result.get('CpuRpm'))}，"
+            f"GPU {rpm_text(result.get('GpuRpm'))}，模式={result.get('FanMode')}；零寫入。"
+        )
+        self._set_busy(False, "風扇狀態已更新")
 
 
 class MsiBatteryWindow:
