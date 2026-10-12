@@ -7,7 +7,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:ApiVersion = '0.5.0'
+$script:ApiVersion = '0.6.0'
 $script:ExpectedManufacturerPattern = 'Micro-Star|MSI'
 $script:FullFeatureModels = @('Sword 16 HX B14VGKG')
 # MSI publishes one byte-identical E15P2IMS.110 image for these three Sword 16
@@ -207,6 +207,59 @@ function Invoke-MsiDirectAcpiGetFan {
     return Invoke-MsiDirectAcpiMethod -Context $Context -Method 'Get_Fan' -Request $request
 }
 
+function Assert-MsiDirectFanCurve {
+    param(
+        [Parameter(Mandatory = $true)][int[]]$Curve,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+
+    if ($Curve.Count -ne 6) {
+        throw "$Name must contain exactly six percentages."
+    }
+    for ($index = 0; $index -lt $Curve.Count; $index++) {
+        if ($Curve[$index] -lt 0 -or $Curve[$index] -gt 100) {
+            throw "$Name point $($index + 1) must be between 0 and 100 percent."
+        }
+        if ($index -gt 0 -and $Curve[$index] -lt $Curve[$index - 1]) {
+            throw "$Name must be non-decreasing from point 1 through point 6."
+        }
+    }
+}
+
+function New-MsiDirectFanSetRequest {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet(1, 2)][byte]$Selector,
+        [Parameter(Mandatory = $true)][byte[]]$GetFanResponse,
+        [Parameter(Mandatory = $true)][int[]]$Curve
+    )
+
+    Assert-MsiDirectFanCurve -Curve $Curve -Name $(if ($Selector -eq 1) { 'CPU curve' } else { 'GPU curve' })
+    if ($GetFanResponse.Length -lt 9 -or $GetFanResponse[0] -eq 0) {
+        throw "Get_Fan($Selector) did not return the eight data bytes required for a lossless Set_Fan request."
+    }
+    [byte[]]$request = [byte[]]::new(32)
+    $request[0] = $Selector
+    # The MSI wrapper prepends selector, then copies all eight bytes returned
+    # by Get_Fan. Preserve the two unknown/reserved bytes exactly.
+    [Array]::Copy($GetFanResponse, 1, $request, 1, 8)
+    for ($index = 0; $index -lt 6; $index++) {
+        $request[$index + 2] = [byte]$Curve[$index]
+    }
+    return ,$request
+}
+
+function Invoke-MsiDirectSetFan {
+    param(
+        [Parameter(Mandatory = $true)]$Context,
+        [Parameter(Mandatory = $true)][byte[]]$Request
+    )
+
+    if ($Request.Length -ne 32 -or $Request[0] -notin 1, 2) {
+        throw 'Set_Fan request must contain 32 bytes and selector 1 or 2.'
+    }
+    return Invoke-MsiDirectAcpiMethod -Context $Context -Method 'Set_Fan' -Request $Request
+}
+
 function Convert-MsiDirectFanCounterToRpm {
     param(
         [Parameter(Mandatory = $true)][byte]$High,
@@ -286,6 +339,232 @@ function Get-MsiDirectFanState {
             Model = $identity.Model
         }
         return $state
+    }
+    finally { Exit-MsiDirectAcpiMutex -Mutex $mutex }
+}
+
+function New-MsiDirectFanPlanInternal {
+    param(
+        [Parameter(Mandatory = $true)]$Context,
+        [Parameter(Mandatory = $true)][ValidateSet('Advanced', 'Automatic')][string]$Mode,
+        [int[]]$CpuCurvePercent,
+        [int[]]$GpuCurvePercent
+    )
+
+    $before = Get-MsiDirectFanStateInternal -Context $Context
+    $commands = [Collections.Generic.List[string]]::new()
+    $cpuRequest = $null
+    $gpuRequest = $null
+    $cpuWriteNeeded = $false
+    $gpuWriteNeeded = $false
+
+    if ($Mode -eq 'Advanced') {
+        if ($null -eq $CpuCurvePercent -or $null -eq $GpuCurvePercent) {
+            throw 'Advanced fan mode requires both CPU and GPU six-point curves.'
+        }
+        Assert-MsiDirectFanCurve -Curve $CpuCurvePercent -Name 'CPU curve'
+        Assert-MsiDirectFanCurve -Curve $GpuCurvePercent -Name 'GPU curve'
+        $cpuWriteNeeded = (($before.CpuCurvePercent -join ',') -ne ($CpuCurvePercent -join ','))
+        $gpuWriteNeeded = (($before.GpuCurvePercent -join ',') -ne ($GpuCurvePercent -join ','))
+        if ($cpuWriteNeeded) {
+            $cpuRead = Invoke-MsiDirectAcpiGetFan -Context $Context -Selector 1
+            $cpuRequest = New-MsiDirectFanSetRequest -Selector 1 -GetFanResponse $cpuRead.Response -Curve $CpuCurvePercent
+            $commands.Add("MSI_ACPI.Set_Fan($(Format-MsiDirectBytes -Bytes $cpuRequest -Maximum 9))")
+        }
+        if ($gpuWriteNeeded) {
+            $gpuRead = Invoke-MsiDirectAcpiGetFan -Context $Context -Selector 2
+            $gpuRequest = New-MsiDirectFanSetRequest -Selector 2 -GetFanResponse $gpuRead.Response -Curve $GpuCurvePercent
+            $commands.Add("MSI_ACPI.Set_Fan($(Format-MsiDirectBytes -Bytes $gpuRequest -Maximum 9))")
+        }
+    }
+    else {
+        $CpuCurvePercent = [int[]]$before.CpuCurvePercent
+        $GpuCurvePercent = [int[]]$before.GpuCurvePercent
+    }
+
+    [byte]$plannedD4 = if ($Mode -eq 'Advanced') {
+        [byte]($before.FanModeData -bor 0x80)
+    }
+    else {
+        [byte]($before.FanModeData -band 0x7F)
+    }
+    $modeWriteNeeded = ($plannedD4 -ne [byte]$before.FanModeData)
+    if ($modeWriteNeeded) {
+        $commands.Add(('MSI_ACPI.Set_Data(0xD4, 0x{0:X2})' -f $plannedD4))
+    }
+
+    return [pscustomobject]@{
+        Success = $true
+        Operation = 'FanPlan'
+        Mode = $Mode
+        CurrentMode = $before.FanMode
+        CurrentCpuCurvePercent = [int[]]$before.CpuCurvePercent
+        CurrentGpuCurvePercent = [int[]]$before.GpuCurvePercent
+        CpuCurvePercent = [int[]]$CpuCurvePercent
+        GpuCurvePercent = [int[]]$GpuCurvePercent
+        CpuWriteNeeded = $cpuWriteNeeded
+        GpuWriteNeeded = $gpuWriteNeeded
+        ModeWriteNeeded = $modeWriteNeeded
+        CpuRequest = $cpuRequest
+        GpuRequest = $gpuRequest
+        CurrentFanModeDataHex = $before.FanModeDataHex
+        PlannedFanModeData = [int]$plannedD4
+        PlannedFanModeDataHex = ('0x{0:X2}' -f $plannedD4)
+        Commands = [string[]]$commands
+        PlannedSetFanCalls = [int]$cpuWriteNeeded + [int]$gpuWriteNeeded
+        PlannedSetDataCalls = [int]$modeWriteNeeded
+        AlreadyApplied = (-not $cpuWriteNeeded -and -not $gpuWriteNeeded -and -not $modeWriteNeeded)
+        Backend = 'DirectWmiAcpi'
+        ServiceIndependent = $true
+        PreservesGetFanData0AndData7 = $true
+        PreservesD4LowSevenBits = $true
+        RequiresAdministrator = $true
+        RequiresConfirmation = $true
+        WritesOnPlan = $false
+        WritesRegistry = $false
+        AutomaticRetry = $false
+    }
+}
+
+function Get-MsiDirectFanPlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('Advanced', 'Automatic')][string]$Mode,
+        [int[]]$CpuCurvePercent,
+        [int[]]$GpuCurvePercent
+    )
+
+    $identity = Assert-MsiDirectHardwareIdentity -Capability Full
+    $mutex = Enter-MsiDirectAcpiMutex
+    try {
+        $plan = New-MsiDirectFanPlanInternal -Context (New-MsiDirectAcpiContext) -Mode $Mode `
+            -CpuCurvePercent $CpuCurvePercent -GpuCurvePercent $GpuCurvePercent
+        $plan | Add-Member -NotePropertyMembers @{
+            ApiVersion = $script:ApiVersion
+            Manufacturer = $identity.Manufacturer
+            Model = $identity.Model
+        }
+        return $plan
+    }
+    finally { Exit-MsiDirectAcpiMutex -Mutex $mutex }
+}
+
+function Set-MsiDirectFanControl {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('Advanced', 'Automatic')][string]$Mode,
+        [int[]]$CpuCurvePercent,
+        [int[]]$GpuCurvePercent,
+        [Parameter(Mandatory = $true)][switch]$ConfirmFanChange
+    )
+
+    if (-not $ConfirmFanChange) { throw 'FanSet requires -ConfirmFanChange.' }
+    if (-not (Test-MsiDirectAdministrator)) { throw 'Administrator privileges are required for fan-control writes.' }
+    if ($Mode -eq 'Advanced') {
+        if ($null -eq $CpuCurvePercent -or $null -eq $GpuCurvePercent) {
+            throw 'Advanced fan mode requires both CPU and GPU six-point curves.'
+        }
+        Assert-MsiDirectFanCurve -Curve $CpuCurvePercent -Name 'CPU curve'
+        Assert-MsiDirectFanCurve -Curve $GpuCurvePercent -Name 'GPU curve'
+    }
+    $null = Assert-MsiDirectHardwareIdentity -Capability Full
+    $mutex = Enter-MsiDirectAcpiMutex
+    $cpuWrites = 0
+    $gpuWrites = 0
+    $modeWrites = 0
+    try {
+        $context = New-MsiDirectAcpiContext
+        $plan = New-MsiDirectFanPlanInternal -Context $context -Mode $Mode `
+            -CpuCurvePercent $CpuCurvePercent -GpuCurvePercent $GpuCurvePercent
+        if ($plan.AlreadyApplied) {
+            return [pscustomobject]@{
+                ApiVersion = $script:ApiVersion
+                Success = $true
+                Operation = 'FanSet'
+                Mode = $Mode
+                CpuCurvePercent = [int[]]$plan.CpuCurvePercent
+                GpuCurvePercent = [int[]]$plan.GpuCurvePercent
+                AlreadyApplied = $true
+                Verified = $true
+                SetFanCalls = 0
+                SetDataCalls = 0
+                WritesRegistry = $false
+                AutomaticRetry = $false
+            }
+        }
+
+        if ($plan.CpuWriteNeeded) {
+            $cpuWrites = 1
+            $write = Invoke-MsiDirectSetFan -Context $context -Request ([byte[]]$plan.CpuRequest)
+            if ($write.Flag -ne 1 -or ($null -ne $write.ReturnValue -and -not [bool]$write.ReturnValue)) {
+                throw "Set_Fan(1) was rejected: $($write.ResponseHex)"
+            }
+            $readBack = Invoke-MsiDirectAcpiGetFan -Context $context -Selector 1
+            [int[]]$curve = @($readBack.Response[2..7] | ForEach-Object { [int]$_ })
+            if ($readBack.Flag -eq 0 -or ($curve -join ',') -ne ($plan.CpuCurvePercent -join ',')) {
+                throw 'Set_Fan(1) read-back did not match the requested CPU curve.'
+            }
+        }
+        if ($plan.GpuWriteNeeded) {
+            $gpuWrites = 1
+            $write = Invoke-MsiDirectSetFan -Context $context -Request ([byte[]]$plan.GpuRequest)
+            if ($write.Flag -ne 1 -or ($null -ne $write.ReturnValue -and -not [bool]$write.ReturnValue)) {
+                throw "Set_Fan(2) was rejected: $($write.ResponseHex)"
+            }
+            $readBack = Invoke-MsiDirectAcpiGetFan -Context $context -Selector 2
+            [int[]]$curve = @($readBack.Response[2..7] | ForEach-Object { [int]$_ })
+            if ($readBack.Flag -eq 0 -or ($curve -join ',') -ne ($plan.GpuCurvePercent -join ',')) {
+                throw 'Set_Fan(2) read-back did not match the requested GPU curve.'
+            }
+        }
+        if ($plan.ModeWriteNeeded) {
+            $modeWrites = 1
+            $write = Invoke-MsiDirectSetData -Context $context -Address 0xD4 -Value ([byte]$plan.PlannedFanModeData)
+            if ($write.Flag -ne 1 -or ($null -ne $write.ReturnValue -and -not [bool]$write.ReturnValue)) {
+                throw "Set_Data(0xD4) was rejected: $($write.ResponseHex)"
+            }
+        }
+
+        $after = Get-MsiDirectFanStateInternal -Context $context
+        if ($after.FanMode -ne $Mode -or
+            ($after.CpuCurvePercent -join ',') -ne ($plan.CpuCurvePercent -join ',') -or
+            ($after.GpuCurvePercent -join ',') -ne ($plan.GpuCurvePercent -join ',')) {
+            throw 'Final fan-control read-back did not match the complete requested state.'
+        }
+        return [pscustomobject]@{
+            ApiVersion = $script:ApiVersion
+            Success = $true
+            Operation = 'FanSet'
+            Mode = $after.FanMode
+            CpuRpm = $after.CpuRpm
+            GpuRpm = $after.GpuRpm
+            CpuCurvePercent = [int[]]$after.CpuCurvePercent
+            GpuCurvePercent = [int[]]$after.GpuCurvePercent
+            FanModeDataHex = $after.FanModeDataHex
+            AlreadyApplied = $false
+            Verified = $true
+            SetFanCalls = $cpuWrites + $gpuWrites
+            SetDataCalls = $modeWrites
+            WritesRegistry = $false
+            Backend = 'DirectWmiAcpi'
+            ServiceIndependent = $true
+            AutomaticRetry = $false
+        }
+    }
+    catch {
+        return [pscustomobject]@{
+            ApiVersion = $script:ApiVersion
+            Success = $false
+            Operation = 'FanSet'
+            Mode = $Mode
+            Verified = $false
+            SetFanCalls = $cpuWrites + $gpuWrites
+            SetDataCalls = $modeWrites
+            WritesRegistry = $false
+            AutomaticRetry = $false
+            DoNotRetryAutomatically = (($cpuWrites + $gpuWrites + $modeWrites) -gt 0)
+            Error = ($_.Exception.Message + ' No retry was attempted; refresh FanStatus before another change.')
+        }
     }
     finally { Exit-MsiDirectAcpiMutex -Mutex $mutex }
 }
@@ -1195,6 +1474,8 @@ function Request-MsiDirectGpuModeSwitch {
 
 Export-ModuleMember -Function `
     Get-MsiDirectFanState, `
+    Get-MsiDirectFanPlan, `
+    Set-MsiDirectFanControl, `
     Get-MsiDirectBatteryState, `
     Get-MsiDirectBatteryPlan, `
     Set-MsiDirectBatteryLimit, `

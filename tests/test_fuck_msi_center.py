@@ -536,12 +536,30 @@ class FanMonitorFlowTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.root.destroy()
 
-    def test_valid_status_is_rendered_as_read_only_telemetry(self) -> None:
+    @staticmethod
+    def advanced_plan() -> dict:
+        return {
+            "Success": True,
+            "Mode": "Advanced",
+            "AlreadyApplied": False,
+            "CpuCurvePercent": [40, 45, 50, 60, 75, 90],
+            "GpuCurvePercent": [0, 45, 50, 60, 75, 90],
+            "PlannedSetFanCalls": 2,
+            "PlannedSetDataCalls": 1,
+            "Commands": ["MSI_ACPI.Set_Fan(01 ...)", "MSI_ACPI.Set_Data(0xD4, 0x8D)"],
+        }
+
+    def synchronous(self, work, done, on_error=None) -> None:
+        done(work())
+
+    def test_valid_status_populates_telemetry_and_curve_editor(self) -> None:
         self.dialog._finish_refresh(self.state())
         self.assertIn("2743 RPM", self.dialog.cpu_var.get())
         self.assertIn("自動", self.dialog.mode_var.get())
         self.assertIn("35% / 40%", self.dialog.cpu_curve_var.get())
         self.assertIn("Get_Fan", self.dialog.raw_var.get())
+        self.assertEqual(self.dialog.cpu_panel.get_values(), [35, 40, 45, 50, 60, 70])
+        self.assertEqual(str(self.dialog.apply_button.cget("state")), "normal")
         self.assertFalse(self.dialog.busy)
 
     def test_refresh_uses_only_fan_status(self) -> None:
@@ -563,18 +581,129 @@ class FanMonitorFlowTests(unittest.TestCase):
         error.assert_called_once()
         self.assertIsNone(self.dialog.status)
 
-    def test_fan_api_rejects_every_non_read_only_command(self) -> None:
+    def test_cancel_after_fresh_plan_sends_no_fan_set(self) -> None:
+        self.dialog._finish_refresh(self.state())
+        self.dialog.cpu_panel.set_values([40, 45, 50, 60, 75, 90], notify=True)
+        self.dialog.gpu_panel.set_values([0, 45, 50, 60, 75, 90], notify=True)
+        with (
+            mock.patch.object(GUI, "invoke_fan_api", return_value=self.advanced_plan()) as api,
+            mock.patch.object(self.app, "_run_async", side_effect=self.synchronous),
+            mock.patch.object(GUI.messagebox, "askyesno", return_value=False),
+        ):
+            self.dialog.prepare_advanced()
+        self.assertEqual(api.call_count, 1)
+        self.assertEqual(api.call_args.args[0], "FanPlan")
+        self.assertFalse(self.dialog.busy)
+
+    def test_confirmed_advanced_curve_sends_one_set_then_refreshes(self) -> None:
+        self.dialog._finish_refresh(self.state())
+        plan = self.advanced_plan()
+        result = {
+            "Success": True, "Verified": True, "Mode": "Advanced",
+            "SetFanCalls": 2, "SetDataCalls": 1,
+        }
+        final = self.state()
+        final.update({
+            "AdvancedMode": True, "FanMode": "Advanced", "FanModeDataHex": "0x8D",
+            "CpuCurvePercent": plan["CpuCurvePercent"],
+            "GpuCurvePercent": plan["GpuCurvePercent"],
+        })
+        self.dialog.cpu_panel.set_values(plan["CpuCurvePercent"], notify=True)
+        self.dialog.gpu_panel.set_values(plan["GpuCurvePercent"], notify=True)
+        with (
+            mock.patch.object(GUI, "invoke_fan_api", side_effect=[plan, result, final]) as api,
+            mock.patch.object(self.app, "_run_async", side_effect=self.synchronous),
+            mock.patch.object(GUI.messagebox, "askyesno", return_value=True),
+        ):
+            self.dialog.prepare_advanced()
+        commands = [call.args[0] if call.args else "FanStatus" for call in api.call_args_list]
+        self.assertEqual(commands, ["FanPlan", "FanSet", "FanStatus"])
+        set_kwargs = api.call_args_list[1].kwargs
+        self.assertTrue(set_kwargs["confirmed"])
+        self.assertEqual(set_kwargs["cpu_curve"], plan["CpuCurvePercent"])
+        self.assertIn("進階", self.dialog.mode_var.get())
+
+    def test_restore_automatic_uses_plan_confirmation_and_one_set(self) -> None:
+        advanced = self.state()
+        advanced.update({"AdvancedMode": True, "FanMode": "Advanced", "FanModeDataHex": "0x8D"})
+        self.dialog._finish_refresh(advanced)
+        plan = {
+            "Success": True, "Mode": "Automatic", "AlreadyApplied": False,
+            "Commands": ["MSI_ACPI.Set_Data(0xD4, 0x0D)"],
+        }
+        result = {"Success": True, "Verified": True, "Mode": "Automatic", "SetFanCalls": 0, "SetDataCalls": 1}
+        with (
+            mock.patch.object(GUI, "invoke_fan_api", side_effect=[plan, result, self.state()]) as api,
+            mock.patch.object(self.app, "_run_async", side_effect=self.synchronous),
+            mock.patch.object(GUI.messagebox, "askyesno", return_value=True),
+        ):
+            self.dialog.prepare_automatic()
+        commands = [call.args[0] if call.args else "FanStatus" for call in api.call_args_list]
+        self.assertEqual(commands, ["FanPlan", "FanSet", "FanStatus"])
+        self.assertEqual(api.call_args_list[1].kwargs["mode"], "Automatic")
+        self.assertTrue(api.call_args_list[1].kwargs["confirmed"])
+
+    def test_curve_control_clamps_a_point_between_its_neighbors(self) -> None:
+        self.dialog._finish_refresh(self.state())
+        self.dialog.cpu_panel._set_point(2, 10)
+        self.assertEqual(self.dialog.cpu_panel.get_values(), [35, 40, 40, 50, 60, 70])
+        self.assertTrue(self.dialog.editor_dirty)
+
+        self.dialog.cpu_panel._set_point(2, 95)
+        self.assertEqual(self.dialog.cpu_panel.get_values(), [35, 40, 50, 50, 60, 70])
+
+    def test_live_refresh_updates_rpm_without_overwriting_dirty_editor(self) -> None:
+        self.dialog._finish_refresh(self.state())
+        self.dialog.cpu_panel.set_values([40, 45, 50, 60, 75, 90], notify=True)
+        updated = self.state()
+        updated.update({
+            "CpuRpm": 3200,
+            "GpuRpm": 1800,
+            "CpuCurvePercent": [30, 35, 40, 45, 50, 55],
+        })
+        with mock.patch.object(self.dialog, "_schedule_live_refresh"):
+            self.dialog._finish_live_refresh(updated)
+        self.assertIn("3200 RPM", self.dialog.cpu_var.get())
+        self.assertIn("1800 RPM", self.dialog.gpu_var.get())
+        self.assertEqual(
+            self.dialog.cpu_panel.get_values(), [40, 45, 50, 60, 75, 90]
+        )
+        self.assertIn("保留", self.dialog.footer_var.get())
+
+    def test_live_refresh_never_starts_overlapping_request(self) -> None:
+        self.dialog._poll_in_flight = True
+        with (
+            mock.patch.object(self.app, "_run_async") as run_async,
+            mock.patch.object(self.dialog, "_schedule_live_refresh") as schedule,
+        ):
+            self.dialog._start_live_refresh()
+        run_async.assert_not_called()
+        schedule.assert_called_once()
+
+    def test_fan_api_arguments_guard_writes_and_curves(self) -> None:
         with mock.patch.object(GUI, "run_process") as run:
             with self.assertRaises(ValueError):
-                GUI.invoke_fan_api("FanSet")
+                GUI.invoke_fan_api("ArbitraryFanCommand")
+            with self.assertRaises(ValueError):
+                GUI.invoke_fan_api(
+                    "FanSet", mode="Advanced", cpu_curve=[40, 30, 50, 60, 70, 80],
+                    gpu_curve=[0, 40, 50, 60, 70, 80], confirmed=True,
+                )
         run.assert_not_called()
-        with mock.patch.object(
-            GUI, "run_process", return_value=(0, '{"Success":true}')
-        ) as run:
-            GUI.invoke_fan_api()
-        arguments = run.call_args.args[0]
-        self.assertEqual(arguments[arguments.index("-Command") + 1], "FanStatus")
-        self.assertFalse(any("Set" in argument for argument in arguments))
+        for command, confirmed in (("FanStatus", False), ("FanPlan", False), ("FanSet", True)):
+            with mock.patch.object(GUI, "run_process", return_value=(0, '{"Success":true}')) as run:
+                kwargs = {}
+                if command != "FanStatus":
+                    kwargs = {
+                        "mode": "Advanced", "cpu_curve": [40, 45, 50, 60, 75, 90],
+                        "gpu_curve": [0, 45, 50, 60, 75, 90], "confirmed": confirmed,
+                    }
+                GUI.invoke_fan_api(command, **kwargs)
+            arguments = run.call_args.args[0]
+            self.assertEqual(arguments[arguments.index("-Command") + 1], command)
+            self.assertEqual("-ConfirmFanChange" in arguments, command == "FanSet")
+            if command != "FanStatus":
+                self.assertEqual(arguments[arguments.index("-CpuCurve") + 1], "40,45,50,60,75,90")
 
 
 class BatteryFlowTests(unittest.TestCase):

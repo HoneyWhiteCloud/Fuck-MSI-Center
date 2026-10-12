@@ -1,4 +1,4 @@
-"""Fuck-MSI-Center: MSI MUX, GPU offsets, fan monitor, system controls and battery limits.
+"""Fuck-MSI-Center: MSI MUX, GPU offsets, fan curves, system controls and battery limits.
 
 The GUI is intentionally a thin process/JSON client.  Firmware, Registry, and
 GPU writes live in guarded PowerShell APIs and are never retried automatically.
@@ -475,14 +475,42 @@ def invoke_battery_api(
     return result
 
 
-def invoke_fan_api(command: str = "FanStatus") -> dict[str, Any]:
-    """Call the strictly read-only direct fan API through PowerShell."""
-    if command != "FanStatus":
-        raise ValueError("風扇 API 僅支援唯讀 FanStatus。")
+def invoke_fan_api(
+    command: str = "FanStatus",
+    *,
+    mode: str | None = None,
+    cpu_curve: list[int] | None = None,
+    gpu_curve: list[int] | None = None,
+    confirmed: bool = False,
+) -> dict[str, Any]:
+    """Call the guarded direct fan status/plan/set API through PowerShell."""
+    if command not in ("FanStatus", "FanPlan", "FanSet"):
+        raise ValueError("不支援的風扇命令。")
+    if mode is not None and mode not in ("Advanced", "Automatic"):
+        raise ValueError("風扇模式僅支援 Advanced 或 Automatic。")
+    if command in ("FanPlan", "FanSet") and mode is None:
+        raise ValueError("FanPlan/FanSet 必須指定模式。")
+    if mode == "Advanced":
+        for name, curve in (("CPU", cpu_curve), ("GPU", gpu_curve)):
+            if curve is None or len(curve) != 6:
+                raise ValueError(f"{name} 曲線必須包含六個百分比。")
+            if any(value < 0 or value > 100 for value in curve):
+                raise ValueError(f"{name} 曲線必須在 0..100%。")
+            if any(curve[index] < curve[index - 1] for index in range(1, 6)):
+                raise ValueError(f"{name} 曲線必須由第 1 點至第 6 點保持非遞減。")
     arguments = [
         str(POWERSHELL), "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
-        "Bypass", "-File", str(API_CLI), "-Command", command, "-Json",
+        "Bypass", "-File", str(API_CLI), "-Command", command,
     ]
+    if mode is not None:
+        arguments.extend(["-FanMode", mode])
+    if cpu_curve is not None:
+        arguments.extend(["-CpuCurve", ",".join(str(value) for value in cpu_curve)])
+    if gpu_curve is not None:
+        arguments.extend(["-GpuCurve", ",".join(str(value) for value in gpu_curve)])
+    if confirmed and command == "FanSet":
+        arguments.append("-ConfirmFanChange")
+    arguments.append("-Json")
     exit_code, output = run_process(arguments)
     result = parse_json_output(output)
     result.setdefault("ProcessExitCode", exit_code)
@@ -666,7 +694,7 @@ class FuckMsiCenterApp:
         )
         self.open_battery_button.pack(fill="x", pady=(8, 0))
         self.open_fan_button = ttk.Button(
-            action_bar, text="風扇監控（唯讀）", command=self.open_fan_window
+            action_bar, text="風扇曲線／監控", command=self.open_fan_window
         )
         self.open_fan_button.pack(fill="x", pady=(8, 0))
 
@@ -1215,58 +1243,292 @@ class FuckMsiCenterApp:
         self.footer_value.configure(text="已複製完整關機命令；工具沒有執行它")
 
 
+class FanCurvePanel:
+    """Six-point monotonic fan curve with a graph and vertical sliders."""
+
+    def __init__(
+        self,
+        parent: ttk.Notebook,
+        app: FuckMsiCenterApp,
+        fan_name: str,
+        color: str,
+        on_change: Callable[[], None],
+    ) -> None:
+        self.app = app
+        self.fan_name = fan_name
+        self.color = color
+        self.on_change = on_change
+        self.values = [0] * 6
+        self.enabled = False
+        self._updating = False
+        self._drag_index: int | None = None
+        self.graph_width = app._px(720)
+        self.graph_height = app._px(190)
+        self.graph_left = app._px(48)
+        self.graph_right = self.graph_width - app._px(22)
+        self.graph_top = app._px(14)
+        self.graph_bottom = self.graph_height - app._px(28)
+
+        self.frame = ttk.Frame(parent, padding=(app._px(8), app._px(10)))
+        self.frame.columnconfigure(0, weight=1)
+        self.canvas = tk.Canvas(
+            self.frame,
+            width=self.graph_width,
+            height=self.graph_height,
+            background="#ffffff",
+            highlightthickness=1,
+            highlightbackground="#c7c7c7",
+        )
+        self.canvas.grid(row=0, column=0, sticky="ew")
+        self.canvas.bind("<Button-1>", self._on_graph_press)
+        self.canvas.bind("<B1-Motion>", self._on_graph_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_graph_release)
+
+        sliders = ttk.Frame(self.frame)
+        sliders.grid(row=1, column=0, sticky="ew", pady=(app._px(8), 0))
+        for column in range(6):
+            sliders.columnconfigure(column, weight=1)
+        self.scale_vars: list[tk.DoubleVar] = []
+        self.value_vars: list[tk.StringVar] = []
+        self.scales: list[ttk.Scale] = []
+        for index in range(6):
+            cell = ttk.Frame(sliders)
+            cell.grid(row=0, column=index, sticky="n", padx=app._px(8))
+            value_var = tk.StringVar(value="0%")
+            scale_var = tk.DoubleVar(value=0)
+            ttk.Label(cell, textvariable=value_var, width=5, anchor="center").pack()
+            scale = ttk.Scale(
+                cell,
+                orient="vertical",
+                from_=100,
+                to=0,
+                length=app._px(112),
+                variable=scale_var,
+                command=lambda raw, point=index: self._on_scale(point, raw),
+            )
+            scale.pack(pady=(app._px(3), 0))
+            ttk.Label(cell, text=f"P{index + 1}", anchor="center").pack()
+            self.scale_vars.append(scale_var)
+            self.value_vars.append(value_var)
+            self.scales.append(scale)
+        self._redraw()
+
+    def set_enabled(self, enabled: bool) -> None:
+        self.enabled = enabled
+        for scale in self.scales:
+            scale.configure(state="normal" if enabled else "disabled")
+
+    def get_values(self) -> list[int]:
+        return list(self.values)
+
+    def set_values(self, values: list[int], *, notify: bool = False) -> None:
+        if (
+            len(values) != 6
+            or any(not isinstance(value, int) or value < 0 or value > 100 for value in values)
+            or any(values[index] < values[index - 1] for index in range(1, 6))
+        ):
+            raise ValueError(f"{self.fan_name} 曲線必須是六個 0..100 的非遞減整數。")
+        self.values = list(values)
+        self._updating = True
+        try:
+            for index, value in enumerate(self.values):
+                self.scale_vars[index].set(value)
+                self.value_vars[index].set(f"{value}%")
+        finally:
+            self._updating = False
+        self._redraw()
+        if notify:
+            self.on_change()
+
+    def _set_point(self, index: int, value: int, *, notify: bool = True) -> None:
+        lower = self.values[index - 1] if index else 0
+        upper = self.values[index + 1] if index < 5 else 100
+        value = max(lower, min(upper, max(0, min(100, int(round(value))))))
+        if value == self.values[index]:
+            self._updating = True
+            try:
+                self.scale_vars[index].set(value)
+            finally:
+                self._updating = False
+            return
+        self.values[index] = value
+        self._updating = True
+        try:
+            self.scale_vars[index].set(value)
+            self.value_vars[index].set(f"{value}%")
+        finally:
+            self._updating = False
+        self._redraw()
+        if notify:
+            self.on_change()
+
+    def _on_scale(self, index: int, raw_value: str) -> None:
+        if self._updating or not self.enabled:
+            return
+        self._set_point(index, int(round(float(raw_value))))
+
+    def _point_coordinates(self, index: int, value: int) -> tuple[float, float]:
+        x = self.graph_left + index * (self.graph_right - self.graph_left) / 5
+        y = self.graph_bottom - value * (self.graph_bottom - self.graph_top) / 100
+        return x, y
+
+    def _redraw(self) -> None:
+        self.canvas.delete("all")
+        for value in (0, 25, 50, 75, 100):
+            y = self._point_coordinates(0, value)[1]
+            self.canvas.create_line(
+                self.graph_left, y, self.graph_right, y, fill="#e4e4e4"
+            )
+            self.canvas.create_text(
+                self.graph_left - self.app._px(8), y, text=f"{value}%", anchor="e",
+                fill="#666666",
+            )
+        coordinates: list[float] = []
+        for index, value in enumerate(self.values):
+            x, y = self._point_coordinates(index, value)
+            coordinates.extend((x, y))
+            self.canvas.create_text(
+                x, self.graph_bottom + self.app._px(16), text=f"P{index + 1}",
+                fill="#555555",
+            )
+        self.canvas.create_line(*coordinates, fill=self.color, width=self.app._px(3))
+        radius = self.app._px(6)
+        for index, value in enumerate(self.values):
+            x, y = self._point_coordinates(index, value)
+            self.canvas.create_oval(
+                x - radius, y - radius, x + radius, y + radius,
+                fill=self.color, outline="#ffffff", width=self.app._px(2),
+            )
+
+    def _on_graph_press(self, event: tk.Event) -> None:
+        if not self.enabled:
+            return
+        distances = []
+        for index, value in enumerate(self.values):
+            x, y = self._point_coordinates(index, value)
+            distances.append(((event.x - x) ** 2 + (event.y - y) ** 2, index))
+        distance, index = min(distances)
+        if distance <= self.app._px(18) ** 2:
+            self._drag_index = index
+
+    def _on_graph_drag(self, event: tk.Event) -> None:
+        if not self.enabled or self._drag_index is None:
+            return
+        value = round(
+            (self.graph_bottom - event.y)
+            * 100
+            / (self.graph_bottom - self.graph_top)
+        )
+        self._set_point(self._drag_index, value)
+
+    def _on_graph_release(self, _event: tk.Event) -> None:
+        self._drag_index = None
+
+
 class MsiFanMonitorWindow:
-    """Read live fan telemetry and controller state without exposing setters."""
+    """Read fan state and apply guarded six-point advanced curves."""
+
+    LIVE_REFRESH_MS = 2000
 
     def __init__(self, app: FuckMsiCenterApp) -> None:
         self.app = app
         self.window = tk.Toplevel(app.root)
-        self.window.title(f"{APP_NAME} | 風扇監控（唯讀）")
+        self.window.title(f"{APP_NAME} | 風扇曲線")
         self.window.transient(app.root)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
-        width = min(app._px(680), int(self.window.winfo_screenwidth() * 0.90))
-        height = min(app._px(430), int(self.window.winfo_screenheight() * 0.90))
+        width = min(app._px(940), int(self.window.winfo_screenwidth() * 0.94))
+        height = min(app._px(790), int(self.window.winfo_screenheight() * 0.94))
         self.window.geometry(f"{width}x{height}")
-        self.window.minsize(min(width, app._px(600)), height)
+        self.window.minsize(min(width, app._px(720)), min(height, app._px(660)))
         self.busy = False
         self.status: dict[str, Any] | None = None
+        self.editor_dirty = False
+        self._closing = False
+        self._poll_after_id: str | None = None
+        self._poll_in_flight = False
+        self._last_live_error: str | None = None
         self.cpu_var = tk.StringVar(value="CPU 風扇：讀取中…")
         self.gpu_var = tk.StringVar(value="GPU 風扇：讀取中…")
         self.mode_var = tk.StringVar(value="控制模式：讀取中…")
         self.cpu_curve_var = tk.StringVar(value="CPU 曲線：讀取中…")
         self.gpu_curve_var = tk.StringVar(value="GPU 曲線：讀取中…")
-        self.raw_var = tk.StringVar(value="")
+        self.raw_var = tk.StringVar(value="尚未更新")
         self.footer_var = tk.StringVar(value="")
+        self.live_refresh_var = tk.BooleanVar(value=True)
 
         outer = ttk.Frame(self.window, padding=app._px(18))
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
-        ttk.Label(outer, text="風扇監控", style="Title.TLabel").grid(
+        outer.rowconfigure(4, weight=1)
+        ttk.Label(outer, text="風扇曲線", style="Title.TLabel").grid(
             row=0, column=0, sticky="w"
         )
         ttk.Label(
             outer,
-            text="直接讀取 MSI_ACPI；不連線 MSI Center/CentralServer，也不提供任何寫入。",
-            wraplength=app._px(620), justify="left", style="Muted.TLabel",
+            text="直接使用 MSI_ACPI。套用前会重新读取、显示精确命令并逐次确认；写入后立即读回，不会自动重试。",
+            wraplength=app._px(780), justify="left", style="Muted.TLabel",
         ).grid(row=1, column=0, sticky="w", pady=(8, 16))
 
         telemetry = ttk.LabelFrame(outer, text="即時轉速", padding=app._px(12))
         telemetry.grid(row=2, column=0, sticky="ew")
-        ttk.Label(telemetry, textvariable=self.cpu_var, style="Status.TLabel").pack(anchor="w")
-        ttk.Label(telemetry, textvariable=self.gpu_var, style="Status.TLabel").pack(anchor="w", pady=(8, 0))
-        ttk.Label(telemetry, textvariable=self.mode_var).pack(anchor="w", pady=(8, 0))
+        telemetry.columnconfigure(0, weight=1)
+        ttk.Label(telemetry, textvariable=self.cpu_var, style="Status.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(telemetry, textvariable=self.gpu_var, style="Status.TLabel").grid(
+            row=1, column=0, sticky="w", pady=(8, 0)
+        )
+        ttk.Label(telemetry, textvariable=self.mode_var).grid(
+            row=2, column=0, sticky="w", pady=(8, 0)
+        )
+        self.live_refresh_check = ttk.Checkbutton(
+            telemetry,
+            text="即時更新（約 2 秒）",
+            variable=self.live_refresh_var,
+            command=self._on_live_toggle,
+        )
+        self.live_refresh_check.grid(row=0, column=1, rowspan=2, sticky="ne", padx=(12, 0))
 
         curves = ttk.LabelFrame(outer, text="目前六點輸出比例", padding=app._px(12))
         curves.grid(row=3, column=0, sticky="ew", pady=(12, 0))
         ttk.Label(curves, textvariable=self.cpu_curve_var).pack(anchor="w")
         ttk.Label(curves, textvariable=self.gpu_curve_var).pack(anchor="w", pady=(6, 0))
+
+        editor = ttk.LabelFrame(outer, text="進階曲線調整", padding=app._px(12))
+        editor.grid(row=4, column=0, sticky="nsew", pady=(12, 0))
+        editor.columnconfigure(0, weight=1)
+        editor.rowconfigure(0, weight=1)
+        self.curve_notebook = ttk.Notebook(editor)
+        self.curve_notebook.grid(row=0, column=0, sticky="nsew")
+        self.cpu_panel = FanCurvePanel(
+            self.curve_notebook, app, "CPU", "#d97706", self._on_editor_change
+        )
+        self.gpu_panel = FanCurvePanel(
+            self.curve_notebook, app, "GPU", "#2563eb", self._on_editor_change
+        )
+        self.curve_notebook.add(self.cpu_panel.frame, text="CPU 曲線")
+        self.curve_notebook.add(self.gpu_panel.frame, text="GPU 曲線")
+        ttk.Label(
+            editor,
+            text="可拖曳曲線節點或使用垂直滑桿；節點會限制在相鄰值之間。P1→P6 為輸出比例，溫度斷點由 firmware 固定。",
+            wraplength=app._px(850), justify="left", style="Muted.TLabel",
+        ).grid(row=1, column=0, sticky="w", pady=(8, 0))
+
         ttk.Label(outer, textvariable=self.raw_var, style="Muted.TLabel").grid(
-            row=4, column=0, sticky="w", pady=(10, 0)
+            row=5, column=0, sticky="w", pady=(10, 0)
         )
         actions = ttk.Frame(outer)
-        actions.grid(row=5, column=0, sticky="ew", pady=(14, 0))
+        actions.grid(row=6, column=0, sticky="ew", pady=(14, 0))
         self.refresh_button = ttk.Button(actions, text="重新整理", command=self.refresh)
         self.refresh_button.pack(side="left")
+        self.automatic_button = ttk.Button(
+            actions, text="恢复自动模式", command=self.prepare_automatic
+        )
+        self.automatic_button.pack(side="left", padx=(10, 0))
+        self.apply_button = ttk.Button(
+            actions, text="套用进阶曲线", command=self.prepare_advanced
+        )
+        self.apply_button.pack(side="right")
         ttk.Label(actions, textvariable=self.footer_var, style="Muted.TLabel").pack(
             side="left", padx=(12, 0)
         )
@@ -1276,13 +1538,20 @@ class MsiFanMonitorWindow:
     def close(self) -> None:
         if self.busy:
             return
+        self._closing = True
+        self._cancel_scheduled_poll()
         self.app.fan_dialog = None
         self.window.destroy()
 
     def _update_actions(self) -> None:
-        self.refresh_button.configure(
-            state="normal" if not self.busy and not self.app.busy else "disabled"
-        )
+        available = not self.busy and not self.app.busy
+        known = bool(self.status and self.status.get("Success") and self.status.get("Supported"))
+        self.refresh_button.configure(state="normal" if available else "disabled")
+        write_state = "normal" if available and known and self.app.admin else "disabled"
+        self.apply_button.configure(state=write_state)
+        self.automatic_button.configure(state=write_state)
+        self.cpu_panel.set_enabled(available and known)
+        self.gpu_panel.set_enabled(available and known)
 
     def _set_busy(self, busy: bool, footer: str = "") -> None:
         self.busy = busy
@@ -1291,6 +1560,8 @@ class MsiFanMonitorWindow:
         self._update_actions()
 
     def _show_error(self, error: Any) -> None:
+        if self._closing:
+            return
         self.status = None
         self.cpu_var.set("CPU 風扇：讀取失敗")
         self.gpu_var.set("GPU 風扇：讀取失敗")
@@ -1298,15 +1569,19 @@ class MsiFanMonitorWindow:
         self._set_busy(False, "唯讀查詢失敗；請重新整理")
         self.app.log(f"FanStatus：{error}")
         messagebox.showerror("風扇監控", str(error), parent=self.window)
+        self._schedule_live_refresh()
 
     def refresh(self) -> None:
-        if self.busy or self.app.busy:
+        if self.busy or self.app.busy or self._poll_in_flight:
             return
+        self._cancel_scheduled_poll()
         self.status = None
         self._set_busy(True, "正在直接讀取風扇狀態…")
         self.app._run_async(invoke_fan_api, self._finish_refresh, self._show_error)
 
-    def _finish_refresh(self, result: dict[str, Any]) -> None:
+    def _apply_status_result(
+        self, result: dict[str, Any], *, update_editor: bool, log_result: bool
+    ) -> None:
         cpu_curve = result.get("CpuCurvePercent")
         gpu_curve = result.get("GpuCurvePercent")
         valid_curves = (
@@ -1315,8 +1590,7 @@ class MsiFanMonitorWindow:
             and all(isinstance(value, int) and 0 <= value <= 100 for value in cpu_curve + gpu_curve)
         )
         if not result.get("Success") or not result.get("Supported") or not valid_curves:
-            self._show_error(result.get("Error") or "韌體未回傳已驗證的風扇資料格式。")
-            return
+            raise ValueError(result.get("Error") or "韌體未回傳已驗證的風扇資料格式。")
 
         def rpm_text(value: Any) -> str:
             return "停止／未回報" if value is None else f"{int(value)} RPM"
@@ -1328,12 +1602,206 @@ class MsiFanMonitorWindow:
         self.mode_var.set(f"控制模式：{mode}")
         self.cpu_curve_var.set("CPU：" + " / ".join(f"{value}%" for value in cpu_curve))
         self.gpu_curve_var.set("GPU：" + " / ".join(f"{value}%" for value in gpu_curve))
-        self.raw_var.set(f"D4={result.get('FanModeDataHex')}；資料來源：Get_Fan / Get_Data（唯讀）")
-        self.app.log(
-            f"FanStatus：CPU {rpm_text(result.get('CpuRpm'))}，"
-            f"GPU {rpm_text(result.get('GpuRpm'))}，模式={result.get('FanMode')}；零寫入。"
+        if update_editor:
+            self.cpu_panel.set_values(cpu_curve)
+            self.gpu_panel.set_values(gpu_curve)
+            self.editor_dirty = False
+        updated_at = dt.datetime.now().strftime("%H:%M:%S")
+        self.raw_var.set(
+            f"{updated_at} 更新；D4={result.get('FanModeDataHex')}；"
+            "資料來源：Get_Fan / Get_Data（唯讀）"
         )
+        if log_result:
+            self.app.log(
+                f"FanStatus：CPU {rpm_text(result.get('CpuRpm'))}，"
+                f"GPU {rpm_text(result.get('GpuRpm'))}，模式={result.get('FanMode')}；零寫入。"
+            )
+
+    def _finish_refresh(self, result: dict[str, Any]) -> None:
+        if self._closing:
+            return
+        try:
+            self._apply_status_result(result, update_editor=True, log_result=True)
+        except (TypeError, ValueError) as error:
+            self._show_error(error)
+            return
         self._set_busy(False, "風扇狀態已更新")
+        self._schedule_live_refresh()
+
+    def _on_editor_change(self) -> None:
+        self.editor_dirty = True
+        self.footer_var.set("曲線已修改，尚未套用；即時更新不會覆蓋編輯值")
+
+    def _on_live_toggle(self) -> None:
+        if self.live_refresh_var.get():
+            self.footer_var.set("已開啟即時轉速更新")
+            self._schedule_live_refresh(delay_ms=0)
+        else:
+            self._cancel_scheduled_poll()
+            self.footer_var.set("已暫停即時轉速更新")
+
+    def _cancel_scheduled_poll(self) -> None:
+        if self._poll_after_id is None:
+            return
+        try:
+            self.window.after_cancel(self._poll_after_id)
+        except tk.TclError:
+            pass
+        self._poll_after_id = None
+
+    def _schedule_live_refresh(self, *, delay_ms: int | None = None) -> None:
+        self._cancel_scheduled_poll()
+        if self._closing or not self.live_refresh_var.get():
+            return
+        delay = self.LIVE_REFRESH_MS if delay_ms is None else delay_ms
+        self._poll_after_id = self.window.after(delay, self._start_live_refresh)
+
+    def _start_live_refresh(self) -> None:
+        self._poll_after_id = None
+        if self._closing or not self.live_refresh_var.get():
+            return
+        if self._poll_in_flight or self.busy or self.app.busy:
+            self._schedule_live_refresh()
+            return
+        self._poll_in_flight = True
+        self.app._run_async(
+            invoke_fan_api, self._finish_live_refresh, self._live_refresh_error
+        )
+
+    def _finish_live_refresh(self, result: dict[str, Any]) -> None:
+        self._poll_in_flight = False
+        if self._closing:
+            return
+        try:
+            self._apply_status_result(
+                result, update_editor=not self.editor_dirty, log_result=False
+            )
+        except (TypeError, ValueError) as error:
+            self._live_refresh_error(error)
+            return
+        self._last_live_error = None
+        if self.editor_dirty:
+            self.footer_var.set("轉速已更新；保留尚未套用的曲線編輯")
+        else:
+            self.footer_var.set("轉速已即時更新")
+        self._update_actions()
+        self._schedule_live_refresh()
+
+    def _live_refresh_error(self, error: Any) -> None:
+        self._poll_in_flight = False
+        if self._closing:
+            return
+        self.footer_var.set("即時更新暫時失敗；將自動重試")
+        error_text = str(error)
+        if error_text != self._last_live_error:
+            self.app.log(f"FanStatus 即時更新暫時失敗：{error_text}")
+            self._last_live_error = error_text
+        self._schedule_live_refresh()
+
+    def _read_editor_curves(self) -> tuple[list[int], list[int]]:
+        return self.cpu_panel.get_values(), self.gpu_panel.get_values()
+
+    def prepare_advanced(self) -> None:
+        if (
+            self.busy or self.app.busy or self._poll_in_flight
+            or not self.app.admin or not self.status
+        ):
+            return
+        try:
+            cpu_curve, gpu_curve = self._read_editor_curves()
+        except ValueError as error:
+            messagebox.showerror("风扇曲线", str(error), parent=self.window)
+            return
+        self._set_busy(True, "正在重新读取并建立进阶曲线计划…")
+        self.app._run_async(
+            lambda: invoke_fan_api(
+                "FanPlan", mode="Advanced", cpu_curve=cpu_curve, gpu_curve=gpu_curve
+            ),
+            self._confirm_advanced,
+            self._show_error,
+        )
+
+    def _confirm_advanced(self, plan: dict[str, Any]) -> None:
+        if not plan.get("Success") or plan.get("Mode") != "Advanced":
+            self._show_error(plan.get("Error") or "风扇曲线计划验证失败。")
+            return
+        if plan.get("AlreadyApplied"):
+            self._set_busy(False, "曲线与进阶模式已经生效")
+            self.refresh()
+            return
+        commands = "\n".join(plan.get("Commands") or [])
+        warning = (
+            "错误的风扇曲线可能导致温度升高、降频或关机。\n"
+            "此操作不写 MSI Registry；重新打开 MSI Center 或切换场景可能覆盖它。\n"
+            "若任何写入或读回失败，工具不会自动重试。\n\n"
+            f"CPU：{' / '.join(f'{value}%' for value in plan.get('CpuCurvePercent') or [])}\n"
+            f"GPU：{' / '.join(f'{value}%' for value in plan.get('GpuCurvePercent') or [])}\n\n"
+            f"预计 Set_Fan：{plan.get('PlannedSetFanCalls')} 次；Set_Data：{plan.get('PlannedSetDataCalls')} 次\n"
+            f"{commands}\n\n确定套用吗？"
+        )
+        self.app.log(f"FanPlan Advanced：{commands or 'already applied'}")
+        if not messagebox.askyesno("确认进阶风扇曲线", warning, parent=self.window):
+            self._set_busy(False, "已取消；没有发送风扇写入")
+            return
+        cpu_curve = list(plan.get("CpuCurvePercent") or [])
+        gpu_curve = list(plan.get("GpuCurvePercent") or [])
+        self.footer_var.set("正在单次写入并读取硬件验证…")
+        self.app._run_async(
+            lambda: invoke_fan_api(
+                "FanSet", mode="Advanced", cpu_curve=cpu_curve,
+                gpu_curve=gpu_curve, confirmed=True,
+            ),
+            self._finish_set,
+            self._show_error,
+        )
+
+    def prepare_automatic(self) -> None:
+        if (
+            self.busy or self.app.busy or self._poll_in_flight
+            or not self.app.admin or not self.status
+        ):
+            return
+        self._set_busy(True, "正在重新读取并建立自动模式计划…")
+        self.app._run_async(
+            lambda: invoke_fan_api("FanPlan", mode="Automatic"),
+            self._confirm_automatic,
+            self._show_error,
+        )
+
+    def _confirm_automatic(self, plan: dict[str, Any]) -> None:
+        if not plan.get("Success") or plan.get("Mode") != "Automatic":
+            self._show_error(plan.get("Error") or "自动模式计划验证失败。")
+            return
+        if plan.get("AlreadyApplied"):
+            self._set_busy(False, "目前已经是自动模式")
+            self.refresh()
+            return
+        commands = "\n".join(plan.get("Commands") or [])
+        if not messagebox.askyesno(
+            "恢复自动风扇模式",
+            "将清除 D4 advanced bit，保留其余位元与当前曲线数据。\n"
+            "写入后会立即读回，失败不会自动重试。\n\n"
+            f"{commands}\n\n确定恢复自动模式吗？",
+            parent=self.window,
+        ):
+            self._set_busy(False, "已取消；没有发送风扇写入")
+            return
+        self.app._run_async(
+            lambda: invoke_fan_api("FanSet", mode="Automatic", confirmed=True),
+            self._finish_set,
+            self._show_error,
+        )
+
+    def _finish_set(self, result: dict[str, Any]) -> None:
+        if not result.get("Success") or result.get("Verified") is not True:
+            self._show_error(result.get("Error") or "风扇硬件读回验证失败。")
+            return
+        self.app.log(
+            f"FanSet：模式={result.get('Mode')}，SetFanCalls={result.get('SetFanCalls')}，"
+            f"SetDataCalls={result.get('SetDataCalls')}；已读回验证。"
+        )
+        self._set_busy(False, "风扇设定已由硬件读回验证")
+        self.refresh()
 
 
 class MsiBatteryWindow:

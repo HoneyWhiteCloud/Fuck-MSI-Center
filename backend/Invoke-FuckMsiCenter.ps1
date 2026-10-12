@@ -10,7 +10,8 @@ param(
         'Status', 'Plan', 'Request',
         'OCStatus', 'OCPlan', 'OCProbe', 'OCSave', 'OCApply',
         'SystemStatus', 'SystemPlan', 'SystemSet',
-        'BatteryStatus', 'BatteryPlan', 'BatterySet', 'FanStatus',
+        'BatteryStatus', 'BatteryPlan', 'BatterySet',
+        'FanStatus', 'FanPlan', 'FanSet',
         'DirectProbe', 'DirectGpuPlan', 'DirectGpuRequest'
     )]
     [string]$Command,
@@ -30,6 +31,12 @@ param(
     [Nullable[int]]$ChargeLimitPercent,
     [switch]$ConfirmBatteryChange,
 
+    [ValidateSet('Advanced', 'Automatic')]
+    [string]$FanMode,
+    [string]$CpuCurve,
+    [string]$GpuCurve,
+    [switch]$ConfirmFanChange,
+
     [Nullable[int]]$CoreOffsetMHz,
     [Nullable[int]]$MemoryOffsetMHz,
     [switch]$ConfirmRegistryWrite,
@@ -42,6 +49,19 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+function ConvertTo-FanCurve {
+    param([Parameter(Mandatory = $true)][string]$Value, [Parameter(Mandatory = $true)][string]$Name)
+
+    $parts = @($Value.Split(',') | ForEach-Object { $_.Trim() })
+    if ($parts.Count -ne 6) { throw "$Name must contain exactly six comma-separated integers." }
+    [int[]]$curve = foreach ($part in $parts) {
+        [int]$parsed = 0
+        if (-not [int]::TryParse($part, [ref]$parsed)) { throw "$Name contains a non-integer value: $part" }
+        $parsed
+    }
+    return ,$curve
+}
 
 try {
     Import-Module (Join-Path $PSScriptRoot 'MsiGpuModeApi.psd1') -Force
@@ -141,6 +161,30 @@ try {
         }
         'FanStatus' {
             Get-MsiDirectFanState
+        }
+        'FanPlan' {
+            if ([string]::IsNullOrWhiteSpace($FanMode)) { throw 'FanPlan requires -FanMode Advanced or Automatic.' }
+            $parameters = @{ Mode = $FanMode }
+            if ($FanMode -eq 'Advanced') {
+                if ([string]::IsNullOrWhiteSpace($CpuCurve) -or [string]::IsNullOrWhiteSpace($GpuCurve)) {
+                    throw 'Advanced FanPlan requires -CpuCurve and -GpuCurve.'
+                }
+                $parameters.CpuCurvePercent = ConvertTo-FanCurve -Value $CpuCurve -Name 'CpuCurve'
+                $parameters.GpuCurvePercent = ConvertTo-FanCurve -Value $GpuCurve -Name 'GpuCurve'
+            }
+            Get-MsiDirectFanPlan @parameters
+        }
+        'FanSet' {
+            if ([string]::IsNullOrWhiteSpace($FanMode)) { throw 'FanSet requires -FanMode Advanced or Automatic.' }
+            $parameters = @{ Mode = $FanMode; ConfirmFanChange = $ConfirmFanChange }
+            if ($FanMode -eq 'Advanced') {
+                if ([string]::IsNullOrWhiteSpace($CpuCurve) -or [string]::IsNullOrWhiteSpace($GpuCurve)) {
+                    throw 'Advanced FanSet requires -CpuCurve and -GpuCurve.'
+                }
+                $parameters.CpuCurvePercent = ConvertTo-FanCurve -Value $CpuCurve -Name 'CpuCurve'
+                $parameters.GpuCurvePercent = ConvertTo-FanCurve -Value $GpuCurve -Name 'GpuCurve'
+            }
+            Set-MsiDirectFanControl @parameters
         }
         'DirectProbe' {
             Get-MsiDirectHardwareProbe
