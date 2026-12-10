@@ -12,7 +12,7 @@ $script:ApiVersion = '0.3.0'
 $script:ModeNames = @('Hybrid', 'Discrete', 'Integrated')
 $script:DirectModule = Join-Path $PSScriptRoot 'MsiDirectHardwareApi.psd1'
 
-Import-Module $script:DirectModule -Force
+if (-not (Get-Module -Name MsiDirectHardwareApi)) { Import-Module $script:DirectModule -ErrorAction Stop }
 
 function ConvertFrom-MsiHexResponse {
     param(

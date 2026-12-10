@@ -7,6 +7,22 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'NvapiDriverLimits.ps1')
 
 $script:ApiVersion = '0.4.0'
+$script:CachedNvapiLimits = $null
+$script:CachedOcHardwareInfo = $null
+$script:SignedBinaryCache = @{}
+
+function Get-MsiGpuOcHardwareInfoCached {
+    if ($null -eq $script:CachedOcHardwareInfo) {
+        $computer = Get-CimInstance -ClassName Win32_ComputerSystem
+        $videoControllers = @(Get-CimInstance -ClassName Win32_VideoController | Select-Object -ExpandProperty Name)
+        $script:CachedOcHardwareInfo = [pscustomobject]@{
+            Manufacturer     = [string]$computer.Manufacturer
+            Model            = [string]$computer.Model
+            VideoControllers = $videoControllers
+        }
+    }
+    return $script:CachedOcHardwareInfo
+}
 $script:FullFeatureModels = @('Sword 16 HX B14VGKG')
 $script:AllowedModels = @(
     'Sword 16 HX B14VEKG',
@@ -70,7 +86,10 @@ function Get-MsiGpuOcDriverLimits {
 
     $registryData = Get-MsiGpuOcRegistryData
     try {
-        $driver = Get-MsiNvapiPstateLimits
+        if ($null -eq $script:CachedNvapiLimits) {
+            $script:CachedNvapiLimits = Get-MsiNvapiPstateLimits
+        }
+        $driver = $script:CachedNvapiLimits
         if (-not $driver.InfoEditable -or -not $driver.CoreEditable -or -not $driver.MemoryEditable) {
             throw 'NVIDIA P0 graphics or memory delta is not editable.'
         }
@@ -177,8 +196,9 @@ function Get-MsiGpuOcState {
 
     $registryData = Get-MsiGpuOcRegistryData
     $limits = Get-MsiGpuOcDriverLimits
-    $computer = Get-CimInstance -ClassName Win32_ComputerSystem
-    $videoControllers = @(Get-CimInstance -ClassName Win32_VideoController | Select-Object -ExpandProperty Name)
+    $hw = Get-MsiGpuOcHardwareInfoCached
+    $computer = $hw
+    $videoControllers = $hw.VideoControllers
     $effective = if ($registryData.Mode -in 1..5) {
         Resolve-MsiGpuOcProfile -Index $registryData.Mode -RegistryData $registryData
     }
@@ -359,6 +379,11 @@ function Test-MsiSignedBinary {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         throw "Required MSI binary was not found: $Path"
     }
+    $item = Get-Item -LiteralPath $Path
+    $cacheKey = "$Path|$($item.Length)|$($item.LastWriteTimeUtc.Ticks)"
+    if ($script:SignedBinaryCache.ContainsKey($cacheKey)) {
+        return $script:SignedBinaryCache[$cacheKey]
+    }
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
     if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
         throw "Authenticode signature is not valid for $Path (status: $($signature.Status))."
@@ -366,12 +391,14 @@ function Test-MsiSignedBinary {
     if ($null -eq $signature.SignerCertificate -or $signature.SignerCertificate.Subject -notmatch 'Micro-Star International') {
         throw "Unexpected signer for $Path"
     }
-    return [pscustomobject]@{
-        Path       = $Path
-        SHA256     = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
-        Signer     = $signature.SignerCertificate.Subject
-        FileVersion = (Get-Item -LiteralPath $Path).VersionInfo.FileVersion
+    $verified = [pscustomobject]@{
+        Path        = $Path
+        SHA256      = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+        Signer      = $signature.SignerCertificate.Subject
+        FileVersion = $item.VersionInfo.FileVersion
     }
+    $script:SignedBinaryCache[$cacheKey] = $verified
+    return $verified
 }
 
 function Test-MsiGpuOcAdministrator {
@@ -389,8 +416,9 @@ function Assert-MsiGpuOcHardwareIdentity {
     if ([string]::IsNullOrWhiteSpace($ExpectedModel) -or [string]::IsNullOrWhiteSpace($ExpectedGpuName)) {
         throw 'Exact ExpectedModel and ExpectedGpuName guards are required.'
     }
-    $computer = Get-CimInstance -ClassName Win32_ComputerSystem
-    $gpuNames = @(Get-CimInstance -ClassName Win32_VideoController | Select-Object -ExpandProperty Name)
+    $hw = Get-MsiGpuOcHardwareInfoCached
+    $computer = $hw
+    $gpuNames = $hw.VideoControllers
     if ([string]$computer.Manufacturer -notmatch 'Micro-Star International') {
         throw "Unexpected system manufacturer: $($computer.Manufacturer)"
     }

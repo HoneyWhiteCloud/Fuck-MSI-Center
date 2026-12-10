@@ -891,3 +891,84 @@ class SystemApiArgumentTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class PersistentWorkerTests(unittest.TestCase):
+    def test_parse_worker_route_classifies_reads_and_writes(self) -> None:
+        read_args = [
+            "powershell.exe", "-NoProfile", "-File",
+            str(GUI.API_CLI), "-Command", "FanStatus", "-Json",
+        ]
+        self.assertEqual(
+            GUI.parse_worker_route(read_args),
+            ("Invoke-FuckMsiCenter.ps1", ["-Command", "FanStatus", "-Json"], False),
+        )
+        for write_cmd in ("Request", "DirectGpuRequest", "OCSave", "OCApply", "SystemSet", "BatterySet", "FanSet"):
+            write_args = [
+                "powershell.exe", "-NoProfile", "-File",
+                str(GUI.API_CLI), "-Command", write_cmd, "-Json",
+            ]
+            route = GUI.parse_worker_route(write_args)
+            self.assertIsNotNone(route)
+            assert route is not None
+            self.assertTrue(route[2], f"{write_cmd} must be classified as state-changing")
+        ap_args = ["powershell.exe", "-NoProfile", "-File", str(GUI.AP_PROBE)]
+        self.assertEqual(
+            GUI.parse_worker_route(ap_args),
+            ("Read-MsiGpuSwitchRequestState.ps1", [], False),
+        )
+
+    def test_ap_state_from_status_avoids_redundant_probe(self) -> None:
+        status = {"Success": True, "ApData1": 2, "ApPending": True, "GetApResponse": "01 00 02"}
+        ap = GUI.ap_state_from_status(status)
+        self.assertEqual(ap, {"Data1": 2, "Pending": True, "RawOutput": "01 00 02"})
+        self.assertIsNone(GUI.ap_state_from_status({"Success": True}))
+
+    def test_persistent_worker_roundtrip_and_no_retry_on_write_crash(self) -> None:
+        import sys
+
+        mock_worker = (
+            "import json, sys\n"
+            "sys.stdout.write(json.dumps({'ready': True}) + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    if req.get('shutdown'):\n"
+            "        sys.stdout.write(json.dumps({'id': req['id'], 'exitCode': 0, 'output': 'bye'}) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "        break\n"
+            "    args = req.get('args', [])\n"
+            "    if 'CRASH_ONCE' in args:\n"
+            "        sys.exit(2)\n"
+            "    sys.stdout.write(json.dumps({'id': req['id'], 'exitCode': 0, 'output': json.dumps({'Success': True, 'Echo': args})}) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+        )
+        worker = GUI.PersistentBackendWorker(
+            command_builder=lambda: [sys.executable, "-u", "-c", mock_worker]
+        )
+        try:
+            code, out = worker.execute(
+                "Invoke-FuckMsiCenter.ps1", ["-Command", "FanStatus", "-Json"], is_write=False
+            )
+            self.assertEqual(code, 0)
+            self.assertIn('"Success": true', out)
+
+            # A state-changing command MUST NEVER be retried if the worker crashes mid-call.
+            start_calls = 0
+            original_start = worker._start_locked
+
+            def counted_start() -> None:
+                nonlocal start_calls
+                start_calls += 1
+                original_start()
+
+            with mock.patch.object(worker, "_start_locked", side_effect=counted_start):
+                with self.assertRaises(BrokenPipeError):
+                    worker.execute(
+                        "Invoke-FuckMsiCenter.ps1",
+                        ["-Command", "FanSet", "CRASH_ONCE"],
+                        is_write=True,
+                    )
+            self.assertEqual(start_calls, 1)
+        finally:
+            worker.shutdown()

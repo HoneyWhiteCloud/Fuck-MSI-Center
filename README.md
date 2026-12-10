@@ -369,3 +369,24 @@ JSON bridge 提供 `BatteryStatus`、`BatteryPlan -ChargeLimitPercent 60|80|100`
 .\backend\Invoke-FuckMsiCenter.ps1 -Command BatteryPlan -ChargeLimitPercent 80 -Json
 ```
 
+
+## 效能最佳化（Persistent Warm Worker）
+
+本最佳化版本保留所有硬體 allowlist、UEFI／WMI cross-check、confirmation guard 與「寫入失敗絕不自動重試」原則，並透過以下架構消除重複冷啟動瓶頸：
+
+- **常駐預熱 PowerShell Worker**（`backend/Start-FuckMsiCenterWorker.ps1`）：GUI 啟動時於背景建立單一隱藏 `powershell.exe` worker，以 UTF-8 NDJSON pipe 處理後續查詢，消除每次操作重新啟動 PowerShell 5.1、`Import-Module -Force` 與 `Add-Type`（`csc.exe`）編譯的延遲。寫入類命令（`Request`、`DirectGpuRequest`、`OCSave`、`OCApply`、`SystemSet`、`BatterySet`、`FanSet`）若發生 pipe 異常會立即失敗，絕不重試。
+- **按需載入與 Session Cache**：`Invoke-FuckMsiCenter.ps1` 只載入該命令所需的單一模組；`MsiDirectHardwareApi.psm1` 直接綁定 `MSI_ACPI` WMI 物件並重用連線、`SeSystemEnvironmentPrivilege` token 與靜態 SMBIOS 身分；`MsiGpuOcApi.psm1` 與 `MsiSystemControlApi.psm1` 依檔案路徑＋大小＋修改時間快取 Authenticode／SHA-256 驗證與靜態 CIM／NVAPI P0 範圍（所有即時 RPM、風扇曲線、電量上限、UEFI byte 5、AP pending 與 GInf 溫度／時脈仍每次即時讀取硬體）。
+- **單次狀態讀取與自適應 UI 佇列**：`Status` 已內含 `ApData1`／`ApPending`，主視窗重新整理與切換預檢不再額外啟動 `Read-MsiGpuSwitchRequestState.ps1`；事件佇列於忙碌時縮短為 10 ms 輪詢。
+
+如需停用常駐 worker 退回原始 one-shot 模式，可設定環境變數：
+
+```powershell
+$env:FUCK_MSI_CENTER_DISABLE_WORKER = "1"
+python .\fuck_msi_center.py
+```
+
+在 Windows 管理員終端機實測前後延遲差距：
+
+```powershell
+python .\benchmark_speedup.py --command FanStatus --iterations 10
+```

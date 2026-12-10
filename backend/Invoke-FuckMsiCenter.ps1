@@ -64,10 +64,21 @@ function ConvertTo-FanCurve {
 }
 
 try {
-    Import-Module (Join-Path $PSScriptRoot 'MsiGpuModeApi.psd1') -Force
-    Import-Module (Join-Path $PSScriptRoot 'MsiGpuOcApi.psd1') -Force
-    Import-Module (Join-Path $PSScriptRoot 'MsiSystemControlApi.psd1') -Force
-    Import-Module (Join-Path $PSScriptRoot 'MsiDirectHardwareApi.psd1') -Force
+    # Lazy-load only the module required by the requested command (avoiding 4x -Force reloads).
+    switch ($Command) {
+        { $_ -in 'Status', 'Plan', 'Request' } {
+            Import-Module (Join-Path $PSScriptRoot 'MsiGpuModeApi.psd1') -ErrorAction Stop
+        }
+        { $_ -in 'OCStatus', 'OCPlan', 'OCProbe', 'OCSave', 'OCApply' } {
+            Import-Module (Join-Path $PSScriptRoot 'MsiGpuOcApi.psd1') -ErrorAction Stop
+        }
+        { $_ -in 'SystemStatus', 'SystemPlan', 'SystemSet' } {
+            Import-Module (Join-Path $PSScriptRoot 'MsiSystemControlApi.psd1') -ErrorAction Stop
+        }
+        default {
+            Import-Module (Join-Path $PSScriptRoot 'MsiDirectHardwareApi.psd1') -ErrorAction Stop
+        }
+    }
 
     $result = switch ($Command) {
         'Status' {
@@ -205,7 +216,7 @@ try {
     }
 
     if ($Json) {
-        $result | ConvertTo-Json -Depth 8
+        $result | ConvertTo-Json -Depth 8 -Compress
     }
     else {
         $result | Format-List *
@@ -229,7 +240,7 @@ catch {
     }
 
     if ($Json) {
-        $failure | ConvertTo-Json -Depth 4
+        $failure | ConvertTo-Json -Depth 4 -Compress
     }
     else {
         $failure | Format-List *

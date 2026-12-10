@@ -29,11 +29,18 @@ $script:FirmwareVariableGuid = '{DD96BAAF-145E-4F56-B1CF-193256298E99}'
 $script:FirmwareVariableAttributes = 0x00000007
 $script:ModeNames = @('Hybrid', 'Discrete', 'Integrated')
 
+$script:CachedIsAdministrator = $null
+$script:CachedBiosIdentity = $null
+$script:CachedAcpiContext = $null
+
 function Test-MsiDirectAdministrator {
-    $principal = [Security.Principal.WindowsPrincipal]::new(
-        [Security.Principal.WindowsIdentity]::GetCurrent()
-    )
-    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($null -eq $script:CachedIsAdministrator) {
+        $principal = [Security.Principal.WindowsPrincipal]::new(
+            [Security.Principal.WindowsIdentity]::GetCurrent()
+        )
+        $script:CachedIsAdministrator = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    return [bool]$script:CachedIsAdministrator
 }
 
 function Assert-MsiDirectHardwareIdentity {
@@ -42,9 +49,15 @@ function Assert-MsiDirectHardwareIdentity {
         [string]$Capability = 'Full'
     )
 
-    $bios = Get-ItemProperty -LiteralPath $script:BiosKey
-    $manufacturer = [string]$bios.SystemManufacturer
-    $model = [string]$bios.SystemProductName
+    if ($null -eq $script:CachedBiosIdentity) {
+        $bios = Get-ItemProperty -LiteralPath $script:BiosKey
+        $script:CachedBiosIdentity = [pscustomobject]@{
+            Manufacturer = [string]$bios.SystemManufacturer
+            Model        = [string]$bios.SystemProductName
+        }
+    }
+    $manufacturer = $script:CachedBiosIdentity.Manufacturer
+    $model = $script:CachedBiosIdentity.Model
     $allowedModels = if ($Capability -eq 'GpuMode') {
         $script:GpuModeModels
     }
@@ -112,36 +125,63 @@ function Format-MsiDirectBytes {
     if ($count -eq 0) {
         return ''
     }
-    return (($Bytes[0..($count - 1)] | ForEach-Object { '{0:X2}' -f $_ }) -join ' ')
+    return [BitConverter]::ToString($Bytes, 0, $count).Replace('-', ' ')
 }
 
 function New-MsiDirectAcpiContext {
-    Add-Type -AssemblyName System.Management
+    if ($null -ne $script:CachedAcpiContext -and $script:CachedAcpiContext.Scope.IsConnected) {
+        return $script:CachedAcpiContext
+    }
+    if (-not ('System.Management.ManagementScope' -as [type])) {
+        Add-Type -AssemblyName System.Management
+    }
     $scope = [System.Management.ManagementScope]::new($script:WmiNamespace)
     $scope.Connect()
-    $searcher = [System.Management.ManagementObjectSearcher]::new(
-        $scope,
-        [System.Management.ObjectQuery]::new('SELECT * FROM MSI_ACPI')
-    )
-    $instances = @($searcher.Get())
-    $target = $instances |
-        Where-Object { [string]$_.Properties['InstanceName'].Value -eq $script:WmiInstanceName } |
-        Select-Object -First 1
-    if ($null -eq $target) {
-        $names = @($instances | ForEach-Object { [string]$_.Properties['InstanceName'].Value })
-        throw ('Expected MSI_ACPI instance was not found. Returned: ' + ($names -join ', '))
+
+    $target = $null
+    try {
+        $escapedName = $script:WmiInstanceName.Replace('\', '\\')
+        $directObj = [System.Management.ManagementObject]::new(
+            $scope,
+            [System.Management.ManagementPath]::new("MSI_ACPI.InstanceName=`"$escapedName`""),
+            $null
+        )
+        $directObj.Get()
+        if ([string]$directObj.Properties['InstanceName'].Value -eq $script:WmiInstanceName) {
+            $target = $directObj
+        }
     }
+    catch {
+        $target = $null
+    }
+
+    if ($null -eq $target) {
+        $searcher = [System.Management.ManagementObjectSearcher]::new(
+            $scope,
+            [System.Management.ObjectQuery]::new('SELECT * FROM MSI_ACPI')
+        )
+        $instances = @($searcher.Get())
+        $target = $instances |
+            Where-Object { [string]$_.Properties['InstanceName'].Value -eq $script:WmiInstanceName } |
+            Select-Object -First 1
+        if ($null -eq $target) {
+            $names = @($instances | ForEach-Object { [string]$_.Properties['InstanceName'].Value })
+            throw ('Expected MSI_ACPI instance was not found. Returned: ' + ($names -join ', '))
+        }
+    }
+
     $packageClass = [System.Management.ManagementClass]::new(
         $scope,
         [System.Management.ManagementPath]::new('Package_32'),
         $null
     )
-    return [pscustomobject]@{
+    $script:CachedAcpiContext = [pscustomobject]@{
         Scope = $scope
         Target = $target
         PackageClass = $packageClass
         InstanceName = $script:WmiInstanceName
     }
+    return $script:CachedAcpiContext
 }
 
 function Invoke-MsiDirectAcpiMethod {
@@ -168,11 +208,11 @@ function Invoke-MsiDirectAcpiMethod {
         throw "$Method returned an invalid response byte array."
     }
     $returnValue = $null
-    $returnProperty = $outParams.Properties |
-        Where-Object { $_.Name -eq 'ReturnValue' } |
-        Select-Object -First 1
-    if ($null -ne $returnProperty) {
-        $returnValue = $returnProperty.Value
+    try {
+        $returnValue = $outParams['ReturnValue']
+    }
+    catch {
+        $returnValue = $null
     }
     return [pscustomobject]@{
         Method = $Method
@@ -912,6 +952,7 @@ namespace FuckMsiCenter.Native
         private const UInt32 TOKEN_ADJUST_PRIVILEGES = 0x0020;
         private const UInt32 SE_PRIVILEGE_ENABLED = 0x00000002;
         private const Int32 ERROR_NOT_ALL_ASSIGNED = 1300;
+        private static volatile bool _privilegeEnabled = false;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct LUID { public UInt32 LowPart; public Int32 HighPart; }
@@ -963,6 +1004,7 @@ namespace FuckMsiCenter.Native
 
         public static void EnableSystemEnvironmentPrivilege()
         {
+            if (_privilegeEnabled) return;
             IntPtr token;
             if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, out token))
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "OpenProcessToken failed");
@@ -980,6 +1022,7 @@ namespace FuckMsiCenter.Native
                 int error = Marshal.GetLastWin32Error();
                 if (error == ERROR_NOT_ALL_ASSIGNED)
                     throw new Win32Exception(error, "SeSystemEnvironmentPrivilege is not available in this process token");
+                _privilegeEnabled = true;
             }
             finally
             {

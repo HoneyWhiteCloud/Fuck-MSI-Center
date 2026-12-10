@@ -9,6 +9,7 @@ confirmation for that request.
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import datetime as dt
 import json
@@ -33,6 +34,18 @@ PROJECT_ROOT = APP_DIR
 BACKEND_DIR = APP_DIR / "backend"
 API_CLI = BACKEND_DIR / "Invoke-FuckMsiCenter.ps1"
 AP_PROBE = BACKEND_DIR / "Read-MsiGpuSwitchRequestState.ps1"
+WORKER_SCRIPT = BACKEND_DIR / "Start-FuckMsiCenterWorker.ps1"
+STATE_CHANGING_COMMANDS = frozenset(
+    {
+        "Request",
+        "DirectGpuRequest",
+        "OCSave",
+        "OCApply",
+        "SystemSet",
+        "BatterySet",
+        "FanSet",
+    }
+)
 OC_API_MODULE = BACKEND_DIR / "MsiGpuOcApi.psd1"
 SYSTEM_API_MODULE = BACKEND_DIR / "MsiSystemControlApi.psd1"
 DIRECT_API_MODULE = BACKEND_DIR / "MsiDirectHardwareApi.psd1"
@@ -302,8 +315,182 @@ def parse_ap_state(output: str) -> tuple[int, bool]:
     return value, bool(value & 0x02)
 
 
-def run_process(arguments: list[str]) -> tuple[int, str]:
-    """Run a hidden child process and return its exit code and combined output."""
+def parse_worker_route(arguments: list[str]) -> tuple[str, list[str], bool] | None:
+    """Extract (script_name, script_args, is_write) if arguments can use the warm worker."""
+    try:
+        file_index = arguments.index("-File")
+    except ValueError:
+        return None
+    if file_index + 1 >= len(arguments):
+        return None
+    script_name = Path(arguments[file_index + 1]).name
+    if script_name not in ("Invoke-FuckMsiCenter.ps1", "Read-MsiGpuSwitchRequestState.ps1"):
+        return None
+    script_args = list(arguments[file_index + 2 :])
+    is_write = False
+    if script_name == "Invoke-FuckMsiCenter.ps1":
+        for idx, token in enumerate(script_args):
+            if token.lower() == "-command" and idx + 1 < len(script_args):
+                is_write = script_args[idx + 1] in STATE_CHANGING_COMMANDS
+                break
+    return script_name, script_args, is_write
+
+
+def ap_state_from_status(status: dict[str, Any]) -> dict[str, Any] | None:
+    """Reuse Get_AP(0) fields already returned by Status to avoid a second backend call."""
+    if "ApData1" not in status or "ApPending" not in status:
+        return None
+    try:
+        data1 = int(status["ApData1"])
+    except (TypeError, ValueError):
+        return None
+    return {
+        "Data1": data1,
+        "Pending": bool(status["ApPending"]),
+        "RawOutput": str(status.get("GetApResponse") or ""),
+    }
+
+
+class PersistentBackendWorker:
+    """Long-lived NDJSON PowerShell worker that eliminates cold-start latency."""
+
+    def __init__(self, command_builder: Callable[[], list[str]] | None = None) -> None:
+        self._lock = threading.Lock()
+        self._process: subprocess.Popen[bytes] | None = None
+        self._next_id = 1
+        self._command_builder = command_builder or self._default_command
+
+    @staticmethod
+    def _default_command() -> list[str]:
+        return [
+            str(POWERSHELL),
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(WORKER_SCRIPT),
+        ]
+
+    def _start_locked(self) -> None:
+        if self._process is not None and self._process.poll() is None:
+            return
+        self._close_locked()
+        creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        proc = subprocess.Popen(
+            self._command_builder(),
+            cwd=str(PROJECT_ROOT),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=creation_flags,
+        )
+        assert proc.stdout is not None
+        ready_raw = proc.stdout.readline()
+        if not ready_raw:
+            stderr_text = ""
+            if proc.stderr is not None:
+                stderr_text = decode_process_output(proc.stderr.read()).strip()
+            proc.terminate()
+            raise RuntimeError(stderr_text or "Persistent backend worker exited before ready handshake.")
+        ready_obj = parse_json_output(decode_process_output(ready_raw))
+        if not ready_obj.get("ready"):
+            proc.terminate()
+            raise RuntimeError(f"Unexpected worker handshake: {ready_obj}")
+        self._process = proc
+
+    def _close_locked(self) -> None:
+        proc = self._process
+        self._process = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(b'{"id":0,"shutdown":true}\n')
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+    def prewarm(self) -> bool:
+        with self._lock:
+            try:
+                self._start_locked()
+                return True
+            except Exception:
+                self._close_locked()
+                return False
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def execute(
+        self, script_name: str, script_args: list[str], *, is_write: bool
+    ) -> tuple[int, str]:
+        with self._lock:
+            attempts = 1 if is_write else 2
+            last_error: Exception | None = None
+            for _ in range(attempts):
+                try:
+                    self._start_locked()
+                    assert self._process is not None
+                    assert self._process.stdin is not None
+                    assert self._process.stdout is not None
+                    req_id = self._next_id
+                    self._next_id += 1
+                    payload = (
+                        json.dumps(
+                            {"id": req_id, "script": script_name, "args": script_args},
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        )
+                        + "\n"
+                    ).encode("utf-8")
+                    self._process.stdin.write(payload)
+                    self._process.stdin.flush()
+                    response_raw = self._process.stdout.readline()
+                    if not response_raw:
+                        raise BrokenPipeError("Persistent backend worker closed stdout unexpectedly.")
+                    response = parse_json_output(decode_process_output(response_raw))
+                    return int(response.get("exitCode", 1)), str(response.get("output", "")).strip()
+                except Exception as exc:
+                    last_error = exc
+                    self._close_locked()
+                    if is_write:
+                        raise
+            assert last_error is not None
+            raise last_error
+
+
+_BACKEND_WORKER = PersistentBackendWorker()
+atexit.register(_BACKEND_WORKER.shutdown)
+
+
+def _worker_enabled() -> bool:
+    if os.environ.get("FUCK_MSI_CENTER_DISABLE_WORKER", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    return os.name == "nt" and WORKER_SCRIPT.is_file()
+
+
+def prewarm_backend_worker() -> None:
+    if _worker_enabled():
+        threading.Thread(target=_BACKEND_WORKER.prewarm, daemon=True).start()
+
+
+def run_process_oneshot(arguments: list[str]) -> tuple[int, str]:
+    """Run a hidden one-shot child process and return its exit code and combined output."""
     creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     completed = subprocess.run(
         arguments,
@@ -317,6 +504,22 @@ def run_process(arguments: list[str]) -> tuple[int, str]:
     stderr = decode_process_output(completed.stderr).strip()
     combined = "\n".join(part for part in (stdout, stderr) if part)
     return completed.returncode, combined
+
+
+def run_process(arguments: list[str]) -> tuple[int, str]:
+    """Run a backend command via the persistent warm worker, falling back to one-shot."""
+    if _worker_enabled():
+        route = parse_worker_route(arguments)
+        if route is not None:
+            script_name, script_args, is_write = route
+            try:
+                return _BACKEND_WORKER.execute(script_name, script_args, is_write=is_write)
+            except Exception as exc:
+                if is_write:
+                    raise RuntimeError(
+                        f"Persistent worker failed during state-changing command (no retry attempted): {exc}"
+                    ) from exc
+    return run_process_oneshot(arguments)
 
 
 def invoke_api(command: str, target: str | None = None) -> dict[str, Any]:
@@ -581,7 +784,9 @@ class FuckMsiCenterApp:
 
         self._configure_style()
         self._build_ui()
-        self.root.after(100, self._drain_events)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        prewarm_backend_worker()
+        self.root.after(10, self._drain_events)
         self.root.after(750, self._watch_monitor_dpi)
         self.log("GUI 已啟動；所有狀態查詢均為唯讀。")
         self.log(
@@ -789,6 +994,10 @@ class FuckMsiCenterApp:
 
         threading.Thread(target=runner, daemon=True).start()
 
+    def _on_close(self) -> None:
+        _BACKEND_WORKER.shutdown()
+        self.root.destroy()
+
     def _drain_events(self) -> None:
         try:
             while True:
@@ -796,7 +1005,8 @@ class FuckMsiCenterApp:
                 callback(*arguments)
         except queue.Empty:
             pass
-        self.root.after(100, self._drain_events)
+        interval = 10 if self.busy else 50
+        self.root.after(interval, self._drain_events)
 
     def _show_background_error(self, error: Exception) -> None:
         self._set_busy(False)
@@ -981,6 +1191,9 @@ class FuckMsiCenterApp:
             status = invoke_api("Status")
             if not self.admin:
                 return status, None, None
+            embedded_ap = ap_state_from_status(status)
+            if embedded_ap is not None:
+                return status, embedded_ap, None
             try:
                 ap_state = read_ap_state()
             except Exception as exc:
@@ -1071,7 +1284,9 @@ class FuckMsiCenterApp:
 
         def work() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
             status = invoke_api("Status")
-            ap_state = read_ap_state()
+            ap_state = ap_state_from_status(status)
+            if ap_state is None:
+                ap_state = read_ap_state()
             plan = invoke_api("Plan", target)
             return status, ap_state, plan
 

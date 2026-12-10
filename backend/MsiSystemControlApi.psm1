@@ -25,7 +25,11 @@ $script:CentralServerPath = 'C:\Program Files (x86)\MSI\MSI Center\MSI.CentralSe
 $script:BaseModulePath = 'C:\Program Files (x86)\MSI\MSI Center\Base Module\API_NB_Base Module.dll'
 $script:DirectHardwareModule = Join-Path $PSScriptRoot 'MsiDirectHardwareApi.psd1'
 
-Import-Module $script:DirectHardwareModule -ErrorAction Stop
+if (-not (Get-Module -Name MsiDirectHardwareApi)) {
+    Import-Module $script:DirectHardwareModule -ErrorAction Stop
+}
+$script:SignedFileCache = @{}
+$script:CachedSystemBios = $null
 
 $script:FeatureDefinitions = [ordered]@{
     WebCam = [pscustomobject]@{
@@ -92,7 +96,8 @@ function Exit-MsiSystemMutex {
 function Format-MsiSystemBytes {
     param([Parameter(Mandatory = $true)][byte[]]$Bytes)
 
-    return (($Bytes | ForEach-Object { '{0:X2}' -f $_ }) -join ' ')
+    if ($Bytes.Length -eq 0) { return '' }
+    return [BitConverter]::ToString($Bytes).Replace('-', ' ')
 }
 
 function New-MsiSystemFrame {
@@ -116,6 +121,11 @@ function Test-MsiSignedFile {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         throw "Required MSI component was not found: $Path"
     }
+    $item = Get-Item -LiteralPath $Path
+    $cacheKey = "$Path|$($item.Length)|$($item.LastWriteTimeUtc.Ticks)"
+    if ($script:SignedFileCache.ContainsKey($cacheKey)) {
+        return $script:SignedFileCache[$cacheKey]
+    }
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
     $subject = if ($null -ne $signature.SignerCertificate) {
         [string]$signature.SignerCertificate.Subject
@@ -127,17 +137,25 @@ function Test-MsiSignedFile {
         throw "MSI component signature validation failed: $Path (status=$($signature.Status), signer=$subject)"
     }
 
-    return [pscustomobject]@{
+    $verified = [pscustomobject]@{
         Path    = $Path
-        Version = [string](Get-Item -LiteralPath $Path).VersionInfo.FileVersion
+        Version = [string]$item.VersionInfo.FileVersion
         Signer  = $subject
     }
+    $script:SignedFileCache[$cacheKey] = $verified
+    return $verified
 }
 
 function Get-MsiSystemContext {
-    $bios = Get-ItemProperty -LiteralPath $script:BiosKey
-    $manufacturer = [string]$bios.SystemManufacturer
-    $model = [string]$bios.SystemProductName
+    if ($null -eq $script:CachedSystemBios) {
+        $bios = Get-ItemProperty -LiteralPath $script:BiosKey
+        $script:CachedSystemBios = [pscustomobject]@{
+            Manufacturer = [string]$bios.SystemManufacturer
+            Model        = [string]$bios.SystemProductName
+        }
+    }
+    $manufacturer = $script:CachedSystemBios.Manufacturer
+    $model = $script:CachedSystemBios.Model
     if ($manufacturer -notmatch $script:ExpectedManufacturerPattern -or $model -ne $script:ExpectedModel) {
         throw "Hardware identity is not the validated MSI $($script:ExpectedModel): manufacturer=$manufacturer, model=$model"
     }
